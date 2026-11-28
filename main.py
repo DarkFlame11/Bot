@@ -2709,44 +2709,139 @@ async def page_nav(c: types.CallbackQuery):
         logging.error(f"Ошибка в page_nav: {e}")
         await c.answer(tr(c.from_user.id, "err"), show_alert=True)
 
+# --- МЕНЕДЖЕР ТРЕКОВ (/mg) ---
+MG_PAGE = 10
+MG_VIEWS: dict[str, str] = {}   # ключ списка -> поисковый запрос ("" = последние треки)
+
+async def _mg_fetch(query: str, page: int):
+    """Возвращает (строки страницы, всего, фактическая страница)."""
+    async with db_pool.acquire() as conn:
+        for pg in dict.fromkeys([page, max(page - 1, 0), 0]):
+            offset = pg * MG_PAGE
+            if query:
+                var = get_search_var(query)
+                if not var:
+                    return [], 0, 0
+                where_expr, score_expr, params, p = _search_query_parts(var, wordstart=False)
+                sql = (
+                    f"SELECT id, title, artist, plays, COUNT(*) OVER() AS total FROM ("
+                    f"  SELECT id, title, artist, plays, ({score_expr}) AS score "
+                    f"  FROM tracks WHERE {where_expr}"
+                    f") sub ORDER BY score DESC, plays DESC NULLS LAST, id DESC "
+                    f"LIMIT ${p} OFFSET ${p + 1}"
+                )
+                rows = await conn.fetch(sql, *params, MG_PAGE, offset)
+            else:
+                rows = await conn.fetch(
+                    "SELECT id, title, artist, plays, COUNT(*) OVER() AS total FROM tracks "
+                    "ORDER BY id DESC LIMIT $1 OFFSET $2", MG_PAGE, offset
+                )
+            if rows:
+                return rows, int(rows[0]['total']), pg
+    return [], 0, 0
+
+async def _mg_render(key: str, page: int):
+    """Текст и клавиатура страницы списка. None — если список устарел."""
+    if key not in MG_VIEWS:
+        return None
+    query = MG_VIEWS[key]
+    rows, total, page = await _mg_fetch(query, page)
+    head = f"🔍 <b>«{html.escape(query)}»</b>" if query else "🛠 <b>Менеджер треков</b>"
+    if not rows:
+        return head + "\n\n😕 Ничего не найдено", InlineKeyboardMarkup(inline_keyboard=[])
+    pages = (total + MG_PAGE - 1) // MG_PAGE
+    first = page * MG_PAGE
+    lines = []
+    for n, r in enumerate(rows, start=first + 1):
+        lines.append(
+            f"<b>{n}.</b> {html.escape(format_track(r['artist'], r['title']))}\n"
+            f"      <code>#{r['id']}</code> · 🎧 {r['plays'] or 0}"
+        )
+    text = (
+        f"{head}\n"
+        f"Найдено: <b>{total}</b> · стр. {page + 1}/{pages}\n"
+        "━━━━━━━━━━━━━━\n"
+        + "\n".join(lines)
+        + "\n━━━━━━━━━━━━━━\n<i>🗑 N — удалить трек с этим номером</i>"
+    )
+    dels = [InlineKeyboardButton(text=f"🗑 {n}", callback_data=f"mg_d_{key}_{page}_{r['id']}")
+            for n, r in enumerate(rows, start=first + 1)]
+    kb_rows = [dels[k:k + 5] for k in range(0, len(dels), 5)]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"mg_p_{key}_{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"mg_p_{key}_{page + 1}"))
+    kb_rows.append(nav)
+    return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
 @dp.message(Command("mg"))
 async def mg_cmd(m: types.Message):
     if m.from_user.id != ADMIN_ID: return
     try:
         args = m.text.split(maxsplit=1)
-        query = args[1].strip() if len(args) > 1 else None
-        pool = await get_db()
-        async with pool.acquire() as conn:
-            if query:
-                var = get_search_var(query)
-                if not var:
-                    await m.answer("❌ Пустой запрос")
-                    return
-                where_expr, score_expr, params, _ = _search_query_parts(var, wordstart=False)
-                sql = (
-                    f"SELECT id, title, artist FROM ("
-                    f"  SELECT id, title, artist, plays, ({score_expr}) AS score "
-                    f"  FROM tracks WHERE {where_expr}"
-                    f") sub "
-                    f"ORDER BY score DESC, plays DESC, id DESC LIMIT 30"
-                )
-                res = await conn.fetch(sql, *params)
-                header = f"🔍 По запросу «{html.escape(query)}»:"
-            else:
-                res = await conn.fetch("SELECT id, title, artist FROM tracks ORDER BY id DESC LIMIT 30")
-                header = "🎵 <b>Последние 30 треков:</b>"
-        if not res:
-            await m.answer("❌ Ничего не найдено")
+        query = args[1].strip() if len(args) > 1 else ""
+        if query and not get_search_var(query):
+            await m.answer("❌ Пустой запрос")
             return
-        lines = [f"{i+1}. [#{r['id']}] {html.escape(format_track(r['artist'], r['title']))}" for i, r in enumerate(res)]
-        h = header + "\n\n" + "\n".join(lines)
-        del_buttons = [InlineKeyboardButton(text=f"🗑#{r['id']}", callback_data=f"del_{r['id']}") for r in res]
-        del_rows = [del_buttons[i:i+5] for i in range(0, len(del_buttons), 5)]
-        kb = InlineKeyboardMarkup(inline_keyboard=del_rows)
-        await m.answer(h, reply_markup=kb, parse_mode="HTML")
+        key = os.urandom(3).hex()
+        while len(MG_VIEWS) >= 30:
+            MG_VIEWS.pop(next(iter(MG_VIEWS)))
+        MG_VIEWS[key] = query
+        res = await _mg_render(key, 0)
+        text, kb = res
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в mg: {e}")
         await m.answer(f"❌ Ошибка: {e}")
+
+@dp.callback_query(F.data.startswith("mg_"))
+async def mg_callbacks(c: types.CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer("❌", show_alert=True)
+        return
+    try:
+        parts = c.data.split("_")
+        action, key, page = parts[1], parts[2], int(parts[3])
+        if key not in MG_VIEWS:
+            await c.answer("⚠️ Список устарел. Открой /mg заново.", show_alert=True)
+            return
+        if action == "d":      # спросить подтверждение
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                r = await conn.fetchrow("SELECT id, title, artist, plays FROM tracks WHERE id=$1", tid)
+            if not r:
+                await c.answer("❌ Трек уже удалён", show_alert=True)
+            else:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"mg_y_{key}_{page}_{tid}"),
+                    InlineKeyboardButton(text="↩️ Отмена", callback_data=f"mg_p_{key}_{page}"),
+                ]])
+                await c.message.edit_text(
+                    f"🗑 <b>Удалить трек?</b>\n\n<b>{html.escape(format_track(r['artist'], r['title']))}</b>\n"
+                    f"<code>#{r['id']}</code> · 🎧 {r['plays'] or 0}\n\n<i>Это действие нельзя отменить.</i>",
+                    reply_markup=kb, parse_mode="HTML"
+                )
+                await c.answer()
+                return
+        elif action == "y":    # удалить
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                await conn.execute("DELETE FROM tracks WHERE id=$1", tid)
+            await c.answer("✅ Удалено")
+        else:
+            await c.answer()
+        res = await _mg_render(key, page)
+        if res:
+            try:
+                await c.message.edit_text(res[0], reply_markup=res[1], parse_mode="HTML")
+            except Exception as e:
+                if "not modified" not in str(e).lower():
+                    raise
+    except Exception as e:
+        logging.error(f"Ошибка в mg_callbacks: {e}")
+        await c.answer("❌ Ошибка", show_alert=True)
 
 # --- ГОЛОСОВАНИЕ ---
 
