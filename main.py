@@ -2109,14 +2109,100 @@ async def stats_cmd(m: types.Message):
             fc = await conn.fetchval("SELECT COUNT(*) FROM favorites")
             pc = await conn.fetchval("SELECT COUNT(*) FROM playlists")
             uc = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_active = TRUE")
-        await m.answer(
+            # Периоды считаем по местному времени бота (BOT_TZ), границы переводим в UTC, как хранится в базе
+            day0 = datetime.datetime.combine(_local_today(), datetime.time.min, tzinfo=_bot_tz())
+            t_today = day0.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            t_week = t_today - datetime.timedelta(days=6)
+            new_t = await conn.fetchval("SELECT COUNT(*) FROM users WHERE joined_at >= $1", t_today)
+            new_w = await conn.fetchval("SELECT COUNT(*) FROM users WHERE joined_at >= $1", t_week)
+            act_t = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= $1", t_today)
+            act_w = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= $1", t_week)
+            left = await conn.fetchval("SELECT COUNT(*) FROM users WHERE is_active = FALSE")
+            pl_t = await conn.fetchval("SELECT COUNT(*) FROM track_plays WHERE played_at >= $1", t_today)
+            pl_w = await conn.fetchval("SELECT COUNT(*) FROM track_plays WHERE played_at >= $1", t_week)
+            top = await conn.fetch(
+                "SELECT t.artist, t.title, COUNT(*) AS c FROM track_plays p JOIN tracks t ON t.id = p.track_id "
+                "WHERE p.played_at >= $1 GROUP BY t.id, t.artist, t.title ORDER BY c DESC, t.id LIMIT 3", t_week
+            )
+        text = (
             f"📊 <b>Статистика</b>\n\n"
             f"Треков: {tc}\nПрослушиваний: {tp}\nИзбранных: {fc}\nПлейлистов: {pc}\n"
-            f"Пользователей: {uc}",
-            parse_mode="HTML"
+            f"Пользователей: {uc}"
+            f"\n\n👥 <b>Пользователи</b>\n"
+            f"Новых: {new_t} сегодня · {new_w} за 7 дней\n"
+            f"Были в боте: {act_t} сегодня · {act_w} за 7 дней\n"
+            f"Ушли из канала: {left}"
+            f"\n\n🎧 <b>Прослушивания</b>\n"
+            f"Сегодня: {pl_t} · За 7 дней: {pl_w}"
         )
+        if top:
+            medals = ["🥇", "🥈", "🥉"]
+            text += "\n\n🔥 <b>Топ недели</b>\n" + "\n".join(
+                f"{medals[i]} {html.escape(format_track(r['artist'], r['title']))} — {r['c']}"
+                for i, r in enumerate(top)
+            )
+        await m.answer(text, parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в stats: {e}")
+
+# --- ОПОВЕЩЕНИЯ АДМИНУ ОБ ОШИБКАХ ---
+import contextvars
+_in_alert = contextvars.ContextVar("in_alert", default=False)
+# Эти ошибки Telegram — обычное дело, не шумим
+_ALERT_IGNORE = ("message is not modified", "query is too old", "bot was blocked by the user",
+                 "user is deactivated", "chat not found", "message to edit not found",
+                 "message can't be deleted", "message to delete not found")
+
+class AdminAlertHandler(logging.Handler):
+    """Присылает админу в личку записи уровня ERROR. Одинаковые ошибки — не чаще раза в 10 минут,
+    всего не больше 10 сообщений в час, чтобы не завалить чат при массовом сбое."""
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self._seen: dict = {}
+        self._sent: list = []
+
+    def emit(self, record):
+        try:
+            if not ADMIN_ID or _in_alert.get():
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            msg = record.getMessage()
+            if record.exc_info and record.exc_info[1] is not None:
+                msg += f"\n{type(record.exc_info[1]).__name__}: {record.exc_info[1]}"
+            low = msg.lower()
+            if any(x in low for x in _ALERT_IGNORE):
+                return
+            key = msg[:120]
+            now = time.time()
+            if now - self._seen.get(key, 0) < 600:
+                return
+            self._sent = [t for t in self._sent if now - t < 3600]
+            if len(self._sent) >= 10:
+                return
+            if len(self._seen) > 200:
+                self._seen = {k: v for k, v in self._seen.items() if now - v < 600}
+            self._seen[key] = now
+            self._sent.append(now)
+            text = "🚨 <b>Ошибка в боте</b>\n<code>" + html.escape(msg[:1500]) + "</code>"
+            loop.create_task(self._send(text))
+        except Exception:
+            pass
+
+    async def _send(self, text):
+        _in_alert.set(True)
+        try:
+            await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+        except Exception:
+            pass
+
+@dp.message(Command("testalert"))
+async def testalert_cmd(m: types.Message):
+    """Админ: проверка, что оповещения об ошибках доходят."""
+    if m.from_user.id != ADMIN_ID: return
+    logging.error("Тестовая ошибка (команда /testalert) — оповещения работают")
 
 @dp.message(Command("topusers"))
 async def topusers_cmd(m: types.Message):
@@ -4370,6 +4456,7 @@ async def main():
     dp.callback_query.middleware(RegisterUserMiddleware())
     dp.message.middleware(SubscriptionMiddleware())
     dp.callback_query.middleware(SubscriptionMiddleware())
+    logging.getLogger().addHandler(AdminAlertHandler())
 
     webhook_url = os.environ.get("WEBHOOK_URL", "")
     if not webhook_url:
