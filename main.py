@@ -3506,6 +3506,219 @@ async def dbbackup_cb(c: types.CallbackQuery):
         except Exception:
             pass
 
+# --- ВОССТАНОВЛЕНИЕ ИЗ БЭКАПА ---
+RESTORE_PENDING: dict[int, str] = {}    # id админа -> путь к скачанному файлу бэкапа
+_restore_running = False
+
+def _restore_convert(v, dtype: str):
+    """Значение из JSON -> тип, который ждёт PostgreSQL."""
+    import base64, decimal
+    if v is None:
+        return None
+    if isinstance(v, dict) and "__bytes_b64__" in v:
+        return base64.b64decode(v["__bytes_b64__"])
+    if dtype in ("timestamp without time zone", "timestamp with time zone"):
+        return datetime.datetime.fromisoformat(v)
+    if dtype == "date":
+        return datetime.date.fromisoformat(v)
+    if dtype.startswith("time"):
+        return datetime.time.fromisoformat(v)
+    if dtype == "numeric":
+        return decimal.Decimal(str(v))
+    if dtype in ("json", "jsonb") and not isinstance(v, str):
+        import json
+        return json.dumps(v)
+    return v
+
+def _restore_load(path: str) -> dict:
+    import json, gzip
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("tables"), dict):
+        raise ValueError("это не файл бэкапа бота")
+    for name, t in data["tables"].items():
+        if not isinstance(t, dict) or "columns" not in t or "rows" not in t:
+            raise ValueError(f"таблица {name}: неверный формат")
+    return data
+
+async def _restore_data(conn, data: dict, replace: bool):
+    """Заливает данные в базу в одной транзакции (при ошибке всё откатывается).
+    replace=False — только добавляет недостающие строки (существующие не трогает).
+    replace=True — сначала очищает таблицы из файла. Возвращает список строк отчёта."""
+    report = []
+    tables = data["tables"]
+    async with conn.transaction():
+        existing = {r['table_name'] for r in await conn.fetch(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")}
+        names = [t for t in tables if t in existing]
+        for t in tables:
+            if t not in existing:
+                report.append(f"⚠️ {t}: такой таблицы нет в базе, пропущена")
+        # порядок: сначала родительские таблицы (на которые ссылаются внешние ключи)
+        deps = {t: set() for t in names}
+        for r in await conn.fetch(
+            "SELECT c.conrelid::regclass::text AS child, c.confrelid::regclass::text AS parent "
+            "FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace "
+            "WHERE c.contype = 'f' AND n.nspname = 'public'"):
+            ch, pa = r['child'].strip('"'), r['parent'].strip('"')
+            if ch in deps and pa in deps and ch != pa:
+                deps[ch].add(pa)
+        order, left = [], dict(deps)
+        while left:
+            ready = sorted(t for t, d in left.items() if not (d - set(order)))
+            if not ready:            # цикл — берём как есть
+                ready = sorted(left)
+            for t in ready:
+                order.append(t)
+                left.pop(t)
+        if replace and names:
+            q = ", ".join(f'"{t}"' for t in names)
+            await conn.execute(f"TRUNCATE {q} RESTART IDENTITY CASCADE")
+        for t in order:
+            colinfo = {r['column_name']: r['data_type'] for r in await conn.fetch(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema='public' AND table_name=$1", t)}
+            src_cols = tables[t]["columns"]
+            keep = [i for i, c in enumerate(src_cols) if c in colinfo]
+            cols = [src_cols[i] for i in keep]
+            if not cols:
+                continue
+            before = await conn.fetchval(f'SELECT COUNT(*) FROM "{t}"')
+            col_sql = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+            ph = ", ".join(f"${i + 1}" for i in range(len(cols)))
+            sql = f'INSERT INTO "{t}" ({col_sql}) VALUES ({ph}) ON CONFLICT DO NOTHING'
+            rows = tables[t]["rows"]
+            for k in range(0, len(rows), 1000):
+                batch = [tuple(_restore_convert(row[i], colinfo[src_cols[i]]) for i in keep)
+                         for row in rows[k:k + 1000]]
+                await conn.executemany(sql, batch)
+            after = await conn.fetchval(f'SELECT COUNT(*) FROM "{t}"')
+            # счётчики автонумерации — на максимум, чтобы новые записи не получали занятые id
+            for c in cols:
+                seq = await conn.fetchval("SELECT pg_get_serial_sequence($1, $2)", f'public."{t}"', c)
+                if seq:
+                    qc = '"' + c.replace('"', '""') + '"'
+                    await conn.execute(
+                        f'SELECT setval($1, COALESCE((SELECT MAX({qc}) FROM "{t}"), 1), '
+                        f'(SELECT MAX({qc}) FROM "{t}") IS NOT NULL)', seq)
+            report.append(f"• {t}: в файле {len(rows)}, добавлено {after - before}, всего {after}")
+    return report
+
+def _restore_summary(data: dict) -> str:
+    meta = data.get("meta") or {}
+    lines = [f"• {t}: {len(v['rows'])}" for t, v in data["tables"].items()]
+    return f"Создан: {meta.get('created_utc', 'неизвестно')} (UTC)\n" + "\n".join(lines)
+
+@dp.message(F.document, F.caption.startswith("/restore"))
+async def restore_file_msg(m: types.Message):
+    """Админ присылает файл бэкапа с подписью /restore."""
+    if m.from_user.id != ADMIN_ID:
+        return
+    doc = m.document
+    name = (doc.file_name or "").lower()
+    if not (name.endswith(".json") or name.endswith(".json.gz")):
+        await m.answer("❌ Нужен файл бэкапа: .json или .json.gz")
+        return
+    if (doc.file_size or 0) > 19 * 1048576:
+        await m.answer("❌ Файл больше 19 МБ — бот не может его скачать (лимит Telegram). Нужен скрипт на компьютере.")
+        return
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="restore_", suffix=".json.gz" if name.endswith(".gz") else ".json")
+    os.close(fd)
+    try:
+        await bot.download(doc, destination=path)
+        data = _restore_load(path)
+    except Exception as e:
+        try: os.remove(path)
+        except Exception: pass
+        await m.answer(f"❌ Не удалось прочитать файл: {html.escape(str(e))}", parse_mode="HTML")
+        return
+    old = RESTORE_PENDING.pop(m.from_user.id, None)
+    if old:
+        try: os.remove(old)
+        except Exception: pass
+    RESTORE_PENDING[m.from_user.id] = path
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить недостающее (безопасно)", callback_data="rs_merge")],
+        [InlineKeyboardButton(text="♻️ Заменить всё из файла", callback_data="rs_replace")],
+        [InlineKeyboardButton(text="✖️ Отмена", callback_data="rs_cancel")],
+    ])
+    await m.answer(
+        "📥 <b>Файл бэкапа прочитан</b>\n\n" + html.escape(_restore_summary(data))
+        + "\n\n<b>Добавить недостающее</b> — существующие данные не трогаются, "
+        "добавляется только то, чего в базе нет (подходит для пустой или новой базы).\n"
+        "<b>Заменить всё</b> — таблицы из файла очищаются и заливаются заново. "
+        "Перед этим бот пришлёт тебе бэкап текущей базы.",
+        parse_mode="HTML", reply_markup=kb
+    )
+
+@dp.callback_query(F.data.startswith("rs_"))
+async def restore_callbacks(c: types.CallbackQuery):
+    global _restore_running
+    if c.from_user.id != ADMIN_ID:
+        await c.answer("❌", show_alert=True)
+        return
+    action = c.data[3:]
+    path = RESTORE_PENDING.get(c.from_user.id)
+    if action == "cancel":
+        RESTORE_PENDING.pop(c.from_user.id, None)
+        if path:
+            try: os.remove(path)
+            except Exception: pass
+        await c.answer("Отменено")
+        try: await c.message.edit_text("✖️ Восстановление отменено, база не менялась.")
+        except Exception: pass
+        return
+    if not path or not os.path.exists(path):
+        await c.answer("⚠️ Файл устарел. Пришли его ещё раз с подписью /restore.", show_alert=True)
+        return
+    if action == "replace":           # второй шаг — подтверждение
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⚠️ Да, заменить", callback_data="rs_replaceyes"),
+            InlineKeyboardButton(text="✖️ Отмена", callback_data="rs_cancel"),
+        ]])
+        await c.answer()
+        await c.message.edit_text(
+            "⚠️ <b>Заменить всё?</b>\n\nТаблицы из файла будут очищены и заполнены данными из бэкапа. "
+            "Всё, что появилось в базе после создания бэкапа (новые треки, голоса, пользователи), "
+            "будет потеряно. Сначала бот пришлёт тебе бэкап текущей базы.",
+            parse_mode="HTML", reply_markup=kb
+        )
+        return
+    if action not in ("merge", "replaceyes"):
+        await c.answer()
+        return
+    if _restore_running:
+        await c.answer("⏳ Восстановление уже идёт", show_alert=True)
+        return
+    replace = action == "replaceyes"
+    _restore_running = True
+    try:
+        await c.answer("⏳ Восстанавливаю…")
+        if replace:
+            await c.message.edit_text("🛟 Сначала сохраняю бэкап текущей базы…")
+            if not await _send_backup(c.message.chat.id):
+                await c.message.answer("❌ Не удалось сделать бэкап текущей базы, поэтому замена отменена.")
+                return
+        await c.message.edit_text("⏳ Восстанавливаю данные…")
+        data = _restore_load(path)
+        async with db_pool.acquire() as conn:
+            report = await _restore_data(conn, data, replace)
+        USER_LANG.clear()
+        await c.message.answer(
+            "✅ <b>Готово</b>\n\n" + html.escape("\n".join(report)), parse_mode="HTML"
+        )
+    except Exception as e:
+        logging.error(f"Ошибка восстановления из бэкапа: {e}")
+        await c.message.answer(
+            f"❌ Восстановление не удалось, изменения откатились: {html.escape(str(e))}", parse_mode="HTML")
+    finally:
+        _restore_running = False
+        RESTORE_PENDING.pop(c.from_user.id, None)
+        try: os.remove(path)
+        except Exception: pass
+
 BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_DAYS", "7"))   # 0 — отключить автоотправку
 
 async def backup_auto_loop():
