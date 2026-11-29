@@ -18,7 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.enums import ChatAction
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery, BotCommand, InlineQueryResultCachedAudio, InlineQueryResultsButton, MenuButtonWebApp, WebAppInfo
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery, BotCommand, InlineQueryResultCachedAudio, InlineQueryResultsButton, MenuButtonWebApp, WebAppInfo
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 
@@ -3315,7 +3315,125 @@ async def dbsize_cmd(m: types.Message):
         lines.append(f"• {html.escape(r['name'])} — {_fmt_mb(r['size'])} (~{max(r['n'], 0)} строк)")
     if pct >= DB_WARN_PCT:
         lines += ["", "⚠️ Место заканчивается. При 100% база станет «только чтение» и записи перестанут работать."]
-    await m.answer("\n".join(lines), parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💾 Создать бэкап (JSON)", callback_data="dbbackup")
+    ]])
+    await m.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+
+_backup_running = False
+
+def _json_default(o):
+    if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
+        return o.isoformat()
+    if isinstance(o, (bytes, bytearray, memoryview)):
+        return {"__bytes_b64__": __import__("base64").b64encode(bytes(o)).decode()}
+    return str(o)   # Decimal, UUID и т.п.
+
+async def _make_backup_file():
+    """Выгружает все таблицы схемы public в один JSON-файл. Возвращает (путь, {таблица: строк}).
+    Вычисляемые столбцы (search_text) пропускаются: они сами пересчитаются при восстановлении."""
+    import json, tempfile
+    counts = {}
+    fd, path = tempfile.mkstemp(prefix="backup_", suffix=".json")
+    os.close(fd)
+    async with db_pool.acquire() as conn:
+        tables = [r['table_name'] for r in await conn.fetch(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name")]
+        with open(path, "w", encoding="utf-8") as f:
+            meta = {"created_utc": datetime.datetime.utcnow().isoformat(), "format": 1}
+            f.write('{"meta": ' + json.dumps(meta) + ', "tables": {')
+            for ti, t in enumerate(tables):
+                cols = [r['column_name'] for r in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name=$1 AND is_generated <> 'ALWAYS' "
+                    "ORDER BY ordinal_position", t)]
+                if not cols:
+                    continue
+                col_sql = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+                rows = await conn.fetch(f'SELECT {col_sql} FROM "{t}"')
+                counts[t] = len(rows)
+                f.write(("," if ti else "") + json.dumps(t) + ': {"columns": ' + json.dumps(cols) + ', "rows": [')
+                for ri, r in enumerate(rows):
+                    f.write(("," if ri else "") + json.dumps([r[c] for c in cols], default=_json_default, ensure_ascii=False))
+                f.write("]}")
+                rows = None
+            f.write("}}")
+    return path, counts
+
+async def _send_backup(chat_id: int, auto: bool = False) -> bool:
+    """Создаёт бэкап и отправляет файлом в чат. Возвращает True при успехе."""
+    global _backup_running
+    if _backup_running:
+        return False
+    _backup_running = True
+    path = None
+    try:
+        path, counts = await _make_backup_file()
+        send_path, name = path, "backup_" + datetime.datetime.now(_bot_tz()).strftime("%Y-%m-%d_%H%M") + ".json"
+        if os.path.getsize(path) > 45 * 1048576:     # лимит Telegram на файл бота — 50 МБ
+            import gzip, shutil
+            send_path = path + ".gz"
+            with open(path, "rb") as fi, gzip.open(send_path, "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+            name += ".gz"
+        if os.path.getsize(send_path) > 49 * 1048576:
+            await bot.send_message(chat_id, "❌ Бэкап получился больше 49 МБ — Telegram не принимает такие файлы. Нужен pg_dump.")
+            return False
+        summary = ", ".join(f"{t}: {n}" for t, n in counts.items() if n)
+        title = "🗓 Автобэкап базы" if auto else "💾 Бэкап базы"
+        await bot.send_document(
+            chat_id,
+            FSInputFile(send_path, filename=name),
+            caption=(f"{title} · {_fmt_mb(os.path.getsize(send_path))}\n{summary}")[:1000]
+        )
+        return True
+    except Exception as e:
+        logging.error(f"Ошибка создания бэкапа: {e}")
+        if not auto:
+            await bot.send_message(chat_id, f"❌ Не удалось создать бэкап: {html.escape(str(e))}", parse_mode="HTML")
+        return False
+    finally:
+        _backup_running = False
+        for p in (path, (path + ".gz") if path else None):
+            try:
+                if p and os.path.exists(p): os.remove(p)
+            except Exception:
+                pass
+
+@dp.callback_query(F.data == "dbbackup")
+async def dbbackup_cb(c: types.CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer("❌", show_alert=True)
+        return
+    if _backup_running:
+        await c.answer("⏳ Бэкап уже создаётся", show_alert=True)
+        return
+    await c.answer("⏳ Создаю бэкап…")
+    ok = await _send_backup(c.message.chat.id)
+    if ok:
+        try:
+            await _set_setting("last_backup_utc", str(time.time()))   # кнопка тоже считается «свежим» бэкапом
+        except Exception:
+            pass
+
+BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_DAYS", "7"))   # 0 — отключить автоотправку
+
+async def backup_auto_loop():
+    """Раз в BACKUP_DAYS дней присылает админу бэкап. Время последнего бэкапа хранится в базе,
+    поэтому перезапуски бота (деплои) не сбивают график и не вызывают лишних отправок."""
+    if not BACKUP_EVERY_DAYS or not ADMIN_ID:
+        return
+    await asyncio.sleep(180)
+    while True:
+        try:
+            last = float(await _get_setting("last_backup_utc") or 0)
+            if time.time() - last >= BACKUP_EVERY_DAYS * 86400:
+                if await _send_backup(ADMIN_ID, auto=True):
+                    await _set_setting("last_backup_utc", str(time.time()))
+        except Exception as e:
+            logging.error(f"Ошибка в backup_auto_loop: {e}")
+        await asyncio.sleep(3600)
 
 async def db_size_watch_loop():
     """Раз в сутки проверяет размер базы и пишет админу, если заполнено ≥ DB_WARN_PCT.
@@ -4579,6 +4697,7 @@ async def main():
 
     asyncio.create_task(vote_auto_close_loop())
     asyncio.create_task(db_size_watch_loop())
+    asyncio.create_task(backup_auto_loop())
     logging.info("✅ Авто-закрытие голосований запущено")
 
     # После перезапуска (например, обновления кода) сразу обновляем посты идущих голосований
