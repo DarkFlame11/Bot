@@ -2881,6 +2881,219 @@ async def page_nav(c: types.CallbackQuery):
         logging.error(f"Ошибка в page_nav: {e}")
         await c.answer(tr(c.from_user.id, "err"), show_alert=True)
 
+# --- КЛИПЫ ДЛЯ СОЦСЕТЕЙ (/clip, только админ) ---
+import textwrap
+CLIP_FONT_BOLD = os.environ.get("CLIP_FONT_BOLD", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+CLIP_FONT = os.environ.get("CLIP_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+
+def _clip_wrap(text: str, width: int, max_lines: int) -> list:
+    lines = textwrap.wrap((text or "").strip(), width=width, break_long_words=True) or [""]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1][:max(width - 1, 1)].rstrip() + "…"
+    return lines
+
+def _clip_layers(title: str, artist: str, tag_lines: list):
+    """Список строк текста: (текст, размер, цвет, y, жирный). Каждая строка центрируется отдельно."""
+    layers, y = [], 300
+    for ln in _clip_wrap(title, 20, 3):
+        layers.append((ln, 70, "white", y, True)); y += 90
+    y += 24
+    for ln in _clip_wrap(artist, 28, 2):
+        layers.append((ln, 46, "0xc3c3e0", y, False)); y += 60
+    layers.append(("Слушай в наушниках", 38, "0x8b8bb0", 1400, False))
+    y = 1610
+    for i, ln in enumerate(tag_lines):
+        layers.append((ln, 50 if i else 40, "white" if i else "0xc3c3e0", y, False)); y += 66
+    return layers
+
+def _clip_cmd(in_path, out_path, start, dur, layer_files, font_bold, font):
+    """Команда ffmpeg: вертикальное видео 1080x1920 с волной L/R (видно, как звук перетекает между ушами).
+    layer_files — список (путь_к_файлу_с_текстом, размер, цвет, y, жирный)."""
+    fade_out_at = max(dur - 1.5, 0.5)
+    parts = [
+        f"[0:a]afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_at}:d=1.5,asplit=2[aout][aw]",
+        "[aw]showwaves=s=960x560:mode=cline:split_channels=1:draw=full:colors=0x9d82ff|0x3fe0ff:rate=30:scale=sqrt,format=rgba[wv]",
+        f"gradients=s=1080x1920:c0=0x04040c:c1=0x1d1247:x0=540:y0=0:x1=540:y1=1920:r=30:duration={dur}[bg]",
+        "[bg][wv]overlay=60:760:format=auto[v0]",
+    ]
+    prev = "v0"
+    for i, (path, size, color, y, bold) in enumerate(layer_files, 1):
+        nxt = f"t{i}"
+        parts.append(
+            f"[{prev}]drawtext=fontfile={font_bold if bold else font}:textfile={path}:fontcolor={color}:"
+            f"fontsize={size}:x=(w-text_w)/2:y={y}[{nxt}]"
+        )
+        prev = nxt
+    # полоса прогресса: серая дорожка + 90 сегментов, которые загораются по времени
+    seg, n = 10, 90
+    chain = ["drawbox=x=90:y=1790:w=900:h=6:color=white@0.25:t=fill"]
+    for k in range(n):
+        chain.append(
+            f"drawbox=x={90 + k * seg}:y=1790:w={seg}:h=6:color=white@0.95:t=fill:enable='gte(t,{round(dur * k / n, 3)})'"
+        )
+    parts.append(f"[{prev}]" + ",".join(chain) + "[vout]")
+    return [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", str(start), "-t", str(dur), "-i", in_path,
+        "-filter_complex", ";".join(parts), "-map", "[vout]", "-map", "[aout]",
+        "-t", str(dur), "-r", "30",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out_path,
+    ]
+
+CLIP_DEFAULT_SEC, CLIP_MIN_SEC, CLIP_MAX_SEC = 20, 10, 40
+_clip_running = False
+
+def _parse_clip_args(text: str):
+    """«миаги капитан 0:45 25s» -> ('миаги капитан', 45, 25). Время начала m:ss, длительность 25s / 25с."""
+    import re as _re
+    toks = (text or "").split()
+    start, dur, words = None, CLIP_DEFAULT_SEC, []
+    for t in toks:
+        if _re.fullmatch(r"\d{1,2}:\d{2}", t):
+            mm, ss = t.split(":")
+            start = int(mm) * 60 + int(ss)
+        elif _re.fullmatch(r"\d{2}[sSсС]", t):
+            dur = max(CLIP_MIN_SEC, min(CLIP_MAX_SEC, int(t[:2])))
+        else:
+            words.append(t)
+    return " ".join(words), start, dur
+
+async def _clip_tag_lines() -> list:
+    tag = os.environ.get("CLIP_TAG", "").strip()
+    if not tag:
+        try:
+            url, title = await get_channel_info()
+        except Exception:
+            url, title = None, None
+        if url and url.startswith("https://t.me/") and "+" not in url and "joinchat" not in url:
+            tag = "@" + url.rsplit("/", 1)[-1]
+        else:
+            tag = title or ""
+    return ["Полная версия в Telegram"] + ([tag] if tag else [])
+
+async def _clip_probe_duration(path: str) -> float:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    return float(out.decode().strip() or 0)
+
+async def _clip_render(in_path, out_path, title, artist, start, dur, tag_lines, workdir):
+    """Собирает видео. Возвращает (успех, текст ошибки)."""
+    layers = _clip_layers(title, artist, tag_lines)
+    layer_files = []
+    for i, (txt, size, color, y, bold) in enumerate(layers):
+        p = os.path.join(workdir, f"l{i}.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(txt)
+        layer_files.append((p, size, color, y, bold))
+    cmd = _clip_cmd(in_path, out_path, start, dur, layer_files, CLIP_FONT_BOLD, CLIP_FONT)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), 240)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return False, "слишком долго (больше 4 минут)"
+    if proc.returncode != 0 or not os.path.exists(out_path):
+        return False, (err.decode(errors="ignore")[-400:] or "ffmpeg завершился с ошибкой")
+    return True, ""
+
+@dp.message(Command("clip"))
+async def clip_cmd(m: types.Message):
+    """Админ: /clip название [м:сс] [25s] — вертикальное видео для TikTok / Shorts / Reels."""
+    if m.from_user.id != ADMIN_ID: return
+    import shutil
+    if not shutil.which("ffmpeg"):
+        await m.answer("❌ На сервере не установлен ffmpeg. Добавь его в Dockerfile и перезапусти бота.")
+        return
+    args = m.text.split(maxsplit=1)
+    query, start, dur = _parse_clip_args(args[1] if len(args) > 1 else "")
+    if not query:
+        await m.answer(
+            "🎬 <b>Клип для соцсетей</b>\n\n"
+            "<code>/clip название трека</code>\n"
+            "<code>/clip название 0:45</code> — начать с 0:45\n"
+            "<code>/clip название 0:45 30s</code> — длина 30 секунд (10–40, по умолчанию 20)\n\n"
+            "Без времени бот берёт отрезок примерно с трети трека.",
+            parse_mode="HTML")
+        return
+    res, total = await run_search(query, limit=5)
+    if not res:
+        await m.answer("😕 Ничего не нашлось")
+        return
+    st = start if start is not None else -1
+    rows = [[InlineKeyboardButton(
+        text="🎬 " + format_track(r['artist'], r['title'])[:55],
+        callback_data=f"clp_{r['id']}_{st}_{dur}"
+    )] for r in res]
+    when = f"с {st // 60}:{st % 60:02d}" if start is not None else "автовыбор места"
+    await m.answer(f"Выбери трек ({when}, {dur} с):", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+@dp.callback_query(F.data.startswith("clp_"))
+async def clip_make_cb(c: types.CallbackQuery):
+    global _clip_running
+    if c.from_user.id != ADMIN_ID:
+        await c.answer("❌", show_alert=True)
+        return
+    if _clip_running:
+        await c.answer("⏳ Другой клип ещё делается", show_alert=True)
+        return
+    import tempfile, shutil
+    _clip_running = True
+    workdir = tempfile.mkdtemp(prefix="clip_")
+    try:
+        _, tid, st, dur = c.data.split("_")
+        tid, st, dur = int(tid), int(st), int(dur)
+        await c.answer("⏳ Делаю клип…")
+        status = await c.message.answer("⏳ Делаю клип, это займёт до минуты…")
+        async with db_pool.acquire() as conn:
+            r = await conn.fetchrow("SELECT id, title, artist, file_id FROM tracks WHERE id=$1", tid)
+        if not r:
+            await status.edit_text("❌ Трек не найден")
+            return
+        for fpath in (CLIP_FONT_BOLD, CLIP_FONT):
+            if not os.path.exists(fpath):
+                await status.edit_text(f"❌ Нет шрифта {fpath}. Установи fonts-dejavu-core (или задай CLIP_FONT).")
+                return
+        src = os.path.join(workdir, "in.audio")
+        try:
+            await bot.download(r['file_id'], destination=src)
+        except Exception as e:
+            await status.edit_text(f"❌ Не удалось скачать аудио (бот может скачивать файлы до 20 МБ): {html.escape(str(e))}", parse_mode="HTML")
+            return
+        length = await _clip_probe_duration(src)
+        if length < 5:
+            await status.edit_text("❌ Не удалось определить длительность трека")
+            return
+        dur = int(min(dur, length))
+        start = st if st >= 0 else int(length * 0.35)
+        start = max(0, min(start, int(length - dur)))
+        out = os.path.join(workdir, "clip.mp4")
+        ok, err = await _clip_render(src, out, r['title'] or "", r['artist'] or "", start, dur,
+                                     await _clip_tag_lines(), workdir)
+        if not ok:
+            logging.error(f"Ошибка рендера клипа: {err}")
+            await status.edit_text(f"❌ Не удалось собрать видео: {html.escape(err)}", parse_mode="HTML")
+            return
+        await bot.send_video(
+            c.message.chat.id, FSInputFile(out, filename="clip.mp4"),
+            width=1080, height=1920, duration=dur, supports_streaming=True,
+            caption=f"🎬 {format_track(r['artist'], r['title'])} · с {start // 60}:{start % 60:02d}, {dur} с\n"
+                    f"Другой отрезок: /clip {r['title']} 1:05"
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        logging.error(f"Ошибка в clip_make_cb: {e}")
+        await c.message.answer(f"❌ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+    finally:
+        _clip_running = False
+        shutil.rmtree(workdir, ignore_errors=True)
+
 # --- МЕНЕДЖЕР ТРЕКОВ (/mg) ---
 MG_PAGE = 10
 MG_VIEWS: dict[str, str] = {}   # ключ списка -> поисковый запрос ("" = последние треки)
