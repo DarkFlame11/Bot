@@ -2391,6 +2391,90 @@ def build_search_text(query: str, total: int, offset: int, res, uid=None) -> str
         + "\n\n" + tr(uid, "tap_listen")
     )
 
+# --- УМНЫЙ ПОДБОР КАНДИДАТОВ ---
+VOTE_RECENT_DAYS = {'day': 3, 'week': 7}   # за какой срок считаем «горячие» треки
+VOTE_FRESH_DAYS = 30                        # «новый» трек — добавлен не раньше чем столько дней назад
+VOTE_EXCLUDE_WINNERS = 3                    # не брать победителей последних N голосований
+
+def _track_key(r) -> str:
+    return _norm_query(f"{r['artist'] or ''} {r['title'] or ''}")
+
+async def _smart_pick(conn, vote_type: str, limit: int):
+    """Подбор для общего голосования (дня/недели):
+    • «горячие» — самые прослушиваемые за последние дни (не за всё время);
+    • не берём победителей последних голосований и треки из уже идущих;
+    • не больше ~30% треков одного исполнителя, без дублей по названию;
+    • 1–2 места под свежие добавления.
+    Возвращает (список треков, пояснение для админа)."""
+    days = VOTE_RECENT_DAYS.get(vote_type, 7)
+    since = datetime.datetime.utcnow() - datetime.timedelta(days=days)
+    fresh_since = datetime.datetime.utcnow() - datetime.timedelta(days=VOTE_FRESH_DAYS)
+    excl_rows = await conn.fetch(
+        """
+        SELECT w.track_id FROM (
+            SELECT (SELECT v.track_id FROM votes v WHERE v.session_id = s.id
+                    GROUP BY v.track_id ORDER BY COUNT(*) DESC, v.track_id LIMIT 1) AS track_id
+            FROM vote_sessions s
+            WHERE s.status <> 'active' AND s.vote_type IN ('day', 'week')
+            ORDER BY s.id DESC LIMIT $1
+        ) w WHERE w.track_id IS NOT NULL
+        UNION
+        SELECT vc.track_id FROM vote_candidates vc JOIN vote_sessions s ON s.id = vc.session_id
+        WHERE s.status = 'active' AND s.vote_type IN ('day', 'week')
+        """, VOTE_EXCLUDE_WINNERS
+    )
+    excluded = [r['track_id'] for r in excl_rows]
+    fresh_slots = 1 if limit <= 5 else 2
+    main_slots = max(limit - fresh_slots, 1)
+    cap = max(1, math.ceil(limit * 0.3))
+
+    chosen, keys, per_artist = [], set(), {}
+
+    def take(rows, n, tag):
+        got = 0
+        for r in rows:
+            if got >= n or len(chosen) >= limit:
+                break
+            key = _track_key(r)
+            art = _norm_query(r['artist'] or '')
+            if key in keys or per_artist.get(art, 0) >= cap:
+                continue
+            keys.add(key)
+            per_artist[art] = per_artist.get(art, 0) + 1
+            d = dict(r)
+            d['tag'] = tag
+            chosen.append(d)
+            got += 1
+        return got
+
+    recent = await conn.fetch(
+        "SELECT t.id, t.title, t.artist, t.plays FROM tracks t "
+        "JOIN track_plays p ON p.track_id = t.id AND p.played_at >= $1 "
+        "WHERE t.id <> ALL($2::int[]) GROUP BY t.id "
+        "ORDER BY COUNT(p.id) DESC, t.plays DESC NULLS LAST, t.id LIMIT 80", since, excluded
+    )
+    take(recent, main_slots, 'hot')
+    alltime = await conn.fetch(
+        "SELECT id, title, artist, plays FROM tracks WHERE id <> ALL($1::int[]) "
+        "ORDER BY plays DESC NULLS LAST, id LIMIT 120", excluded
+    )
+    if len(chosen) < main_slots:           # за период мало прослушиваний — добираем лидерами за всё время
+        take(alltime, main_slots - len(chosen), 'top')
+    taken_ids = [c['id'] for c in chosen]
+    fresh = await conn.fetch(
+        "SELECT id, title, artist, plays FROM tracks WHERE created_at >= $1 AND id <> ALL($2::int[]) "
+        "ORDER BY created_at DESC, id DESC LIMIT 40", fresh_since, excluded + taken_ids
+    )
+    take(fresh, fresh_slots, 'new')
+    if len(chosen) < limit:                # всё ещё не набрали — добираем из общего списка
+        take(alltime, limit - len(chosen), 'top')
+    n_hot = sum(1 for c in chosen if c['tag'] == 'hot')
+    n_new = sum(1 for c in chosen if c['tag'] == 'new')
+    note = (f"Подбор: 🔥 {n_hot} горячих за {days} дн."
+            + (f" · 🆕 {n_new} новых" if n_new else "")
+            + (f" · исключено прошлых победителей/участвующих: {len(excluded)}" if excluded else ""))
+    return chosen, note
+
 # --- ПРЕДПРОСМОТР ГОЛОСОВАНИЯ ---
 VOTE_DRAFTS: dict[str, dict] = {}
 VOTE_MAX_CANDIDATES = 10
@@ -2400,11 +2484,13 @@ def _vd_text(d) -> str:
     timer = f"закроется через {d['hours']} ч" if d['hours'] else "без таймера (закроешь вручную)"
     lines = []
     for i, t in enumerate(d['tracks'], 1):
-        lines.append(f"{i}. {html.escape(format_track(t['artist'], t['title']))} · {t.get('plays') or 0} 🎧")
+        mark = " 🆕" if t.get('tag') == 'new' else ""
+        lines.append(f"{i}. {html.escape(format_track(t['artist'], t['title']))}{mark} · {t.get('plays') or 0} 🎧")
     warn = "\n\n⚠️ Нужно минимум 2 трека." if len(d['tracks']) < 2 else ""
     return (
         f"🔎 <b>Предпросмотр голосования</b>\n«{label}» · {timer}\n\n"
         + "\n".join(lines) + warn
+        + (f"\n\n<i>{html.escape(d['note'])}</i>" if d.get('note') else "")
         + "\n\n❌ N — убрать трек · ➕ — добавить свой · ⏱ — таймер\n"
         "<i>В канал пока ничего не отправлено.</i>"
     )
@@ -2435,11 +2521,11 @@ async def _vd_refresh(d):
         if "not modified" not in str(e).lower():
             logging.warning(f"Не удалось обновить предпросмотр голосования: {e}")
 
-async def _vd_create_and_show(m: types.Message, vote_type: str, period: str, artist, hours, tracks):
+async def _vd_create_and_show(m: types.Message, vote_type: str, period: str, artist, hours, tracks, note=None):
     did = os.urandom(4).hex()
     d = {
         'id': did, 'vote_type': vote_type, 'period': period, 'artist': artist, 'hours': hours,
-        'tracks': [dict(t) for t in tracks],
+        'tracks': [dict(t) for t in tracks], 'note': note,
     }
     while len(VOTE_DRAFTS) >= 10:
         VOTE_DRAFTS.pop(next(iter(VOTE_DRAFTS)))
@@ -3188,14 +3274,17 @@ async def _start_vote(m: types.Message, vote_type: str, limit: int, hours: int =
         if canonical_artist:
             tracks = await _fetch_vote_tracks(conn, cands[0], limit)
         else:
-            tracks = await conn.fetch(
-                "SELECT id, title, artist, plays FROM tracks ORDER BY plays DESC NULLS LAST, id LIMIT $1", limit
-            )
+            tracks, note = await _smart_pick(conn, vote_type, limit)
+            if len(tracks) < 2:      # база маленькая или всё исключено — берём просто лидеров
+                tracks = await conn.fetch(
+                    "SELECT id, title, artist, plays FROM tracks ORDER BY plays DESC NULLS LAST, id LIMIT $1", limit
+                )
+                note = "Подбор: просто лидеры по прослушиваниям (для умного подбора мало данных)"
         if len(tracks) < 2:
             who = f"у {html.escape(canonical_artist)}" if canonical_artist else "в базе"
             await m.answer(f"❌ Мало треков {who} (нужно минимум 2)")
             return
-    await _vd_create_and_show(m, vote_type, period, canonical_artist, hours, tracks)
+    await _vd_create_and_show(m, vote_type, period, canonical_artist, hours, tracks, note if not canonical_artist else None)
 
 async def _do_close_vote(session: dict):
     """Закрыть голосование по объекту сессии (используется вручную и авто-таймером)."""
