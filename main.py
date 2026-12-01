@@ -3923,6 +3923,75 @@ async def restore_callbacks(c: types.CallbackQuery):
 
 BACKUP_EVERY_DAYS = float(os.environ.get("BACKUP_DAYS", "7"))   # 0 — отключить автоотправку
 
+# --- СОХРАНЕНИЕ ЧЕРНОВИКОВ В БАЗЕ (переживают перезапуск/деплой) ---
+_DRAFTS_LAST = None
+
+def _drafts_snapshot() -> dict:
+    import json as _json
+    snap = {}
+    for kind, store in (("vote", VOTE_DRAFTS), ("req", REQ_DRAFTS)):
+        for k, v in list(store.items()):
+            snap[(kind, k)] = _json.dumps(v, ensure_ascii=False, default=str)
+    for k, v in list(MG_VIEWS.items()):
+        snap[("mg", k)] = _json.dumps(v, ensure_ascii=False)
+    return snap
+
+async def drafts_load():
+    """При запуске: поднимает черновики из базы."""
+    import json as _json
+    global _DRAFTS_LAST
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS bot_drafts (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, "
+                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (kind, id))"
+            )
+            rows = await conn.fetch("SELECT kind, id, data FROM bot_drafts ORDER BY updated_at")
+        n = 0
+        for r in rows:
+            try:
+                val = _json.loads(r['data'])
+            except Exception:
+                continue
+            if r['kind'] == 'vote' and isinstance(val, dict):
+                VOTE_DRAFTS[r['id']] = val; n += 1
+            elif r['kind'] == 'req' and isinstance(val, dict):
+                REQ_DRAFTS[r['id']] = val; n += 1
+            elif r['kind'] == 'mg' and isinstance(val, str):
+                MG_VIEWS[r['id']] = val
+        _DRAFTS_LAST = _drafts_snapshot()
+        if n:
+            logging.info(f"✅ Восстановлено черновиков: {n}")
+    except Exception as e:
+        logging.warning(f"Не удалось загрузить черновики: {e}")
+
+async def drafts_save(force: bool = False):
+    """Записывает черновики в базу, если что-то изменилось."""
+    global _DRAFTS_LAST
+    snap = _drafts_snapshot()
+    if not force and snap == _DRAFTS_LAST:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("DELETE FROM bot_drafts")
+                if snap:
+                    await conn.executemany(
+                        "INSERT INTO bot_drafts (kind, id, data) VALUES ($1, $2, $3)",
+                        [(k[0], k[1], v) for k, v in snap.items()]
+                    )
+        _DRAFTS_LAST = snap
+    except Exception as e:
+        logging.warning(f"Не удалось сохранить черновики: {e}")
+
+async def drafts_save_loop():
+    while True:
+        await asyncio.sleep(15)
+        try:
+            await drafts_save()
+        except Exception as e:
+            logging.warning(f"drafts_save_loop: {e}")
+
 async def backup_auto_loop():
     """Раз в BACKUP_DAYS дней присылает админу бэкап. Время последнего бэкапа хранится в базе,
     поэтому перезапуски бота (деплои) не сбивают график и не вызывают лишних отправок."""
@@ -5154,6 +5223,8 @@ async def main():
     else:
         logging.info("✅ Webhook проверен — chat_member апдейты включены")
 
+    await drafts_load()
+    asyncio.create_task(drafts_save_loop())
     asyncio.create_task(vote_auto_close_loop())
     asyncio.create_task(db_size_watch_loop())
     asyncio.create_task(backup_auto_loop())
@@ -5173,6 +5244,10 @@ async def main():
     except (KeyboardInterrupt, SystemExit):
         logging.info("Остановка бота... webhook оставляем зарегистрированным, "
                      "чтобы Telegram копил апдейты до следующего запуска")
+        try:
+            await drafts_save()
+        except Exception:
+            pass
         await runner.cleanup()
         if db_pool:
             await db_pool.close()
