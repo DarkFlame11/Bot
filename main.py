@@ -207,6 +207,7 @@ STR = {
     "rnd_db_empty": "📭 В базе пока нет треков", "rnd_no_match": "📭 Подходящих треков нет", "rnd_none": "❌ Нет треков",
     "search_prompt": "🔍 <b>Поиск</b>\n\nНапиши название трека или имя исполнителя.\nРаботает и по-русски, и латиницей.",
     "nothing_found": "😕 По запросу <b>«{q}»</b> ничего не нашлось.\n\nПопробуй другое написание, часть названия или только имя исполнителя.",
+    "sugg_head": "😕 По запросу <b>«{q}»</b> точного совпадения нет.\n\n💡 Возможно, вы имели в виду:",
     "search_head": "🔍 <b>«{q}»</b> · найдено {total} · стр. {page}/{pages}",
     "tap_listen": "👇🏼 Нажми на номер, чтобы послушать",
     "nav_back": "◀️ Назад", "nav_next": "Вперёд ▶️",
@@ -325,6 +326,7 @@ STR = {
     "rnd_db_empty": "📭 No tracks in the database yet", "rnd_no_match": "📭 No matching tracks", "rnd_none": "❌ No tracks",
     "search_prompt": "🔍 <b>Search</b>\n\nType a track title or an artist name.\nWorks with Cyrillic and Latin letters.",
     "nothing_found": "😕 Nothing found for <b>“{q}”</b>.\n\nTry a different spelling, part of the title or just the artist name.",
+    "sugg_head": "😕 No exact match for <b>“{q}”</b>.\n\n💡 Did you mean:",
     "search_head": "🔍 <b>“{q}”</b> · found {total} · page {page}/{pages}",
     "tap_listen": "👇🏼 Tap a number to listen",
     "nav_back": "◀️ Back", "nav_next": "Next ▶️",
@@ -829,6 +831,7 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        await conn.execute("ALTER TABLE missed_searches ADD COLUMN IF NOT EXISTS suggested BOOLEAN DEFAULT FALSE")
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_missed_searches_time ON missed_searches (created_at DESC)"
         )
@@ -2262,7 +2265,8 @@ async def missed_cmd(m: types.Message):
                 await m.answer(f"🧹 Список очищен: удалено записей {n}")
                 return
             rows = await conn.fetch(
-                "SELECT query, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users "
+                "SELECT query, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users, "
+                "BOOL_OR(COALESCE(suggested, FALSE)) AS sugg "
                 "FROM missed_searches "
                 "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' "
                 "GROUP BY query ORDER BY cnt DESC, MAX(created_at) DESC LIMIT 20"
@@ -2279,12 +2283,13 @@ async def missed_cmd(m: types.Message):
             )
             return
         lines = [
-            f"{i}. <b>{html.escape(r['query'])}</b> — {r['cnt']}× · {r['users']} чел."
+            f"{i}. <b>{html.escape(r['query'])}</b> — {r['cnt']}× · {r['users']} чел." + (" 💡" if r['sugg'] else "")
             for i, r in enumerate(rows, 1)
         ]
         await m.answer(
             f"🔎 <b>Искали, но не нашли</b> (30 дней, всего {total})\n\n" + "\n".join(lines)
-            + "\n\nДобавь эти треки в канал — и запросы начнут находиться.\n"
+            + "\n\n💡 — бот предложил похожие треки, но точного совпадения не было.\n"
+            "Добавь эти треки в канал — и запросы начнут находиться.\n"
             "Очистить список: <code>/missed clear</code>",
             parse_mode="HTML"
         )
@@ -2369,7 +2374,7 @@ def build_search_keyboard(query: str, offset: int, total: int, uid=None) -> Inli
     rows.append([InlineKeyboardButton(text=tr(uid, "page_of", p=current_page, n=total_pages), callback_data="noop")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
-async def log_missed_search(query: str, user_id):
+async def log_missed_search(query: str, user_id, suggested: bool = False):
     """Запоминает запрос без результатов — для админской команды /missed."""
     if user_id == ADMIN_ID:
         return  # тестовые запросы админа не засоряют статистику
@@ -2379,7 +2384,7 @@ async def log_missed_search(query: str, user_id):
     try:
         async with db_pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO missed_searches (query, user_id) VALUES ($1, $2)", q, user_id
+                "INSERT INTO missed_searches (query, user_id, suggested) VALUES ($1, $2, $3)", q, user_id, suggested
             )
     except Exception as e:
         logging.warning(f"Не удалось записать пустой запрос: {e}")
@@ -2851,6 +2856,48 @@ async def rq_text_msg(m: types.Message, state: FSMContext):
     await state.clear()
     await m.answer("✅ Текст обновлён. Проверь пост выше и нажми «Опубликовать».")
 
+# --- ПОДСКАЗКИ «ВОЗМОЖНО, ВЫ ИМЕЛИ В ВИДУ…» ---
+SUGGEST_FUZZY_MIN = float(os.environ.get("SUGGEST_FUZZY_MIN", "0.45"))
+
+async def _suggest_tracks(query: str, limit: int = 5):
+    """Когда точных совпадений нет: треки, где встречается хотя бы одно слово запроса
+    (с начала слова) или слово, похожее на него (опечатка). Ранжирование: больше совпавших слов, затем популярность."""
+    try:
+        var = get_search_var(query)
+        if not var:
+            return []
+        toks = []
+        for v in var:
+            for t in _tokens(v):
+                if len(t) >= 4 and t not in SEARCH_STOPWORDS and t not in toks:
+                    toks.append(t)
+        toks = toks[:8]
+        if not toks:
+            return []
+        params, conds, scores = [], [], []
+        for t in toks:
+            params.append("% " + _esc_like(t) + "%")          # слово начинается с t
+            p_w = len(params)
+            cond = f"{HAY_SQL} ILIKE ${p_w}"
+            score = f"CASE WHEN {HAY_SQL} ILIKE ${p_w} THEN 10 ELSE 0 END"
+            if len(t) >= 5:
+                params.append(t)
+                p_f = len(params)
+                sim = f"strict_word_similarity(${p_f}, {HAY_SQL})"
+                cond += f" OR {sim} >= {SUGGEST_FUZZY_MIN}"
+                score += f" + CASE WHEN {sim} >= {SUGGEST_FUZZY_MIN} THEN 6 ELSE 0 END"
+            conds.append("(" + cond + ")")
+            scores.append("(" + score + ")")
+        sql = (
+            f"SELECT id, title, artist, plays FROM tracks WHERE {' OR '.join(conds)} "
+            f"ORDER BY ({' + '.join(scores)}) DESC, plays DESC NULLS LAST, id DESC LIMIT ${len(params) + 1}"
+        )
+        async with db_pool.acquire() as conn:
+            return await conn.fetch(sql, *params, limit)
+    except Exception as e:
+        logging.warning(f"Не удалось подобрать подсказки: {e}")
+        return []
+
 _MENU_TEXTS = set()
 for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang"):
     _MENU_TEXTS |= btn_all(_k)
@@ -2867,8 +2914,15 @@ async def search(m: types.Message, state: FSMContext):
     await bot.send_chat_action(m.chat.id, ChatAction.TYPING)
     res, total = await run_search(q, offset=0)
     if total == 0:
-        await log_missed_search(q, m.from_user.id)
-        await m.answer(tr(m.from_user.id, "nothing_found", q=html.escape(q[:50])), parse_mode="HTML")
+        sugg = await _suggest_tracks(q)
+        await log_missed_search(q, m.from_user.id, bool(sugg))
+        if sugg:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text=("🎧 " + format_track(r['artist'], r['title']))[:60], callback_data=f"track_{r['id']}"
+            )] for r in sugg])
+            await m.answer(tr(m.from_user.id, "sugg_head", q=html.escape(q[:50])), reply_markup=kb, parse_mode="HTML")
+        else:
+            await m.answer(tr(m.from_user.id, "nothing_found", q=html.escape(q[:50])), parse_mode="HTML")
         return
     ids = [r['id'] for r in res]
     h = build_search_text(q, total, 0, res, m.from_user.id)
