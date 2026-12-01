@@ -208,6 +208,7 @@ STR = {
     "search_prompt": "🔍 <b>Поиск</b>\n\nНапиши название трека или имя исполнителя.\nРаботает и по-русски, и латиницей.",
     "nothing_found": "😕 По запросу <b>«{q}»</b> ничего не нашлось.\n\nПопробуй другое написание, часть названия или только имя исполнителя.",
     "sugg_head": "😕 По запросу <b>«{q}»</b> точного совпадения нет.\n\n💡 Возможно, вы имели в виду:",
+    "missed_found": "🎉 Ты искал <b>«{q}»</b> — этот трек появился!",
     "search_head": "🔍 <b>«{q}»</b> · найдено {total} · стр. {page}/{pages}",
     "tap_listen": "👇🏼 Нажми на номер, чтобы послушать",
     "nav_back": "◀️ Назад", "nav_next": "Вперёд ▶️",
@@ -327,6 +328,7 @@ STR = {
     "search_prompt": "🔍 <b>Search</b>\n\nType a track title or an artist name.\nWorks with Cyrillic and Latin letters.",
     "nothing_found": "😕 Nothing found for <b>“{q}”</b>.\n\nTry a different spelling, part of the title or just the artist name.",
     "sugg_head": "😕 No exact match for <b>“{q}”</b>.\n\n💡 Did you mean:",
+    "missed_found": "🎉 You were looking for <b>“{q}”</b> — this track has just been added!",
     "search_head": "🔍 <b>“{q}”</b> · found {total} · page {page}/{pages}",
     "tap_listen": "👇🏼 Tap a number to listen",
     "nav_back": "◀️ Back", "nav_next": "Next ▶️",
@@ -832,6 +834,7 @@ async def init_db():
             )
         """)
         await conn.execute("ALTER TABLE missed_searches ADD COLUMN IF NOT EXISTS suggested BOOLEAN DEFAULT FALSE")
+        await conn.execute("ALTER TABLE missed_searches ADD COLUMN IF NOT EXISTS notified BOOLEAN DEFAULT FALSE")
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_missed_searches_time ON missed_searches (created_at DESC)"
         )
@@ -1470,6 +1473,59 @@ async def request_text_handler(m: types.Message, state: FSMContext):
     await state.clear()
     await m.answer(tr(m.from_user.id, "req_ok"), reply_markup=get_menu(m.from_user.id))
 
+async def notify_missed_found(track_id: int, artist: str, title: str):
+    """Новый трек появился в базе: сообщаем тем, кто недавно искал его и не нашёл (один раз)."""
+    try:
+        hay0 = " " + _norm_query(f"{artist} {title}") + " "
+        hays = [hay0]
+        for fn in (translit_to_latin, translit_to_latin_simple):
+            x = fn(hay0)
+            if x and x not in hays:
+                hays.append(x)
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT query, user_id FROM missed_searches "
+                "WHERE user_id IS NOT NULL AND NOT COALESCE(notified, FALSE) "
+                "AND created_at >= CURRENT_TIMESTAMP - INTERVAL '45 days' "
+                "GROUP BY query, user_id"
+            )
+        hits = []
+        for r in rows:
+            for v in get_search_var(r['query']):
+                toks = _tokens(v)
+                if toks and any(all((" " + t) in h for t in toks) for h in hays):
+                    hits.append(r)
+                    break
+        if not hits:
+            return
+        hits = hits[:100]
+        uids = list({r['user_id'] for r in hits})
+        async with db_pool.acquire() as conn:
+            lrows = await conn.fetch("SELECT user_id, lang FROM users WHERE user_id = ANY($1::bigint[])", uids)
+        langs = {x['user_id']: x['lang'] for x in lrows}
+        sent = 0
+        for r in hits:
+            uid = r['user_id']
+            lang = USER_LANG.get(uid) or (langs.get(uid) if langs.get(uid) in LANGS else "ru")
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text=("🎧 " + format_track(artist, title))[:60], callback_data=f"track_{track_id}")]])
+            try:
+                await bot.send_message(uid, tr(lang, "missed_found", q=html.escape(r['query'][:50])),
+                                       parse_mode="HTML", reply_markup=kb)
+                sent += 1
+            except Exception as e:
+                logging.info(f"Не удалось уведомить {uid} о новом треке: {e}")
+            await asyncio.sleep(0.05)
+        async with db_pool.acquire() as conn:
+            await conn.executemany(
+                "UPDATE missed_searches SET notified = TRUE WHERE query = $1 AND user_id = $2",
+                [(r['query'], r['user_id']) for r in hits]
+            )
+        if sent and ADMIN_ID:
+            await bot.send_message(ADMIN_ID, f"📬 Сообщил о новом треке {sent} чел., которые его искали.")
+    except Exception as e:
+        logging.warning(f"notify_missed_found: {e}")
+
 @dp.channel_post(F.audio)
 async def save_track(m: types.Message):
     t = m.audio.title or "Unknown"
@@ -1477,11 +1533,13 @@ async def save_track(m: types.Message):
     f = m.audio.file_id
     try:
         async with db_pool.acquire() as conn:
-            result = await conn.execute(
-                "INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            new_id = await conn.fetchval(
+                "INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id",
                 t, a, f
             )
-        if result == "INSERT 0 1" and ADMIN_ID:
+        if new_id:
+            asyncio.create_task(notify_missed_found(new_id, a, t))
+        if new_id and ADMIN_ID:
             track_name = html.escape(format_track(a, t))
             await bot.send_message(
                 ADMIN_ID,
@@ -1503,8 +1561,10 @@ async def imp_track(m: types.Message):
             if await conn.fetchval("SELECT 1 FROM tracks WHERE file_id=$1", f):
                 await m.answer("⚠️ Уже есть")
                 return
-            await conn.execute("INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3)", t, a, f)
+            new_id = await conn.fetchval("INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3) RETURNING id", t, a, f)
             await m.answer(f"✅ Сохранено: {a} — {t}")
+            if new_id:
+                asyncio.create_task(notify_missed_found(new_id, a, t))
         except Exception as e:
             logging.error(f"Ошибка импорта трека: {e}")
 
@@ -2268,12 +2328,12 @@ async def missed_cmd(m: types.Message):
                 "SELECT query, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users, "
                 "BOOL_OR(COALESCE(suggested, FALSE)) AS sugg "
                 "FROM missed_searches "
-                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' "
+                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE) "
                 "GROUP BY query ORDER BY cnt DESC, MAX(created_at) DESC LIMIT 20"
             )
             total = await conn.fetchval(
                 "SELECT COUNT(*) FROM missed_searches "
-                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days'"
+                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE)"
             )
         if not rows:
             await m.answer(
@@ -2288,7 +2348,8 @@ async def missed_cmd(m: types.Message):
         ]
         await m.answer(
             f"🔎 <b>Искали, но не нашли</b> (30 дней, всего {total})\n\n" + "\n".join(lines)
-            + "\n\n💡 — бот предложил похожие треки, но точного совпадения не было.\n"
+            + "\n\n📬 Когда трек появится в канале, бот сам сообщит тем, кто его искал.\n"
+            "💡 — бот предложил похожие треки, но точного совпадения не было.\n"
             "Добавь эти треки в канал — и запросы начнут находиться.\n"
             "Очистить список: <code>/missed clear</code>",
             parse_mode="HTML"
