@@ -850,6 +850,9 @@ class RequestForm(StatesGroup):
 class BuyStarsForm(StatesGroup):
     waiting_amount = State()
 
+class ReqDraftForm(StatesGroup):
+    waiting_text = State()
+
 class VoteDraftForm(StatesGroup):
     waiting_query = State()
     waiting_hours = State()
@@ -2703,6 +2706,151 @@ async def vd_hours_msg(m: types.Message, state: FSMContext):
     await _vd_refresh(d)
     await m.answer("✅ Таймер обновлён")
 
+# --- ПРЕДПРОСМОТР ПОСТА-ПРИГЛАШЕНИЯ (/askreq) ---
+REQ_DRAFTS: dict[str, dict] = {}
+
+def _rq_post_kb() -> InlineKeyboardMarkup:
+    # в предпросмотре кнопка «неживая»: настоящая ссылка появится при публикации
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📝 Подать заявку", callback_data="noop")]])
+
+def _rq_ctrl_kb(did: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"rq_pub_{did}")],
+        [InlineKeyboardButton(text="✏️ Изменить текст", callback_data=f"rq_edit_{did}"),
+         InlineKeyboardButton(text="✖️ Отмена", callback_data=f"rq_cancel_{did}")],
+    ])
+
+def _rq_body(m: types.Message, is_command: bool) -> str:
+    """Текст поста из сообщения админа. Если он оформил текст средствами Telegram (жирный и т.п.) —
+    берём как HTML; если писал теги руками — оставляем как есть."""
+    ents = [e for e in (m.entities or []) if e.type != "bot_command"]
+    src = m.html_text if ents else (m.text or "")
+    if is_command:
+        parts = src.split(maxsplit=1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    return src.strip()
+
+async def _rq_show(m: types.Message, custom_text: str):
+    """Показывает админу пост так, как он будет выглядеть в канале, и кнопки управления."""
+    try:
+        post_msg = await m.answer(custom_text or REQUEST_DEFAULT_TEXT, parse_mode="HTML", reply_markup=_rq_post_kb())
+    except Exception as e:
+        await m.answer(f"❌ Не получается показать пост (проверь HTML-разметку): {html.escape(str(e))}", parse_mode="HTML")
+        return
+    did = os.urandom(4).hex()
+    while len(REQ_DRAFTS) >= 10:
+        REQ_DRAFTS.pop(next(iter(REQ_DRAFTS)))
+    ctrl = await m.answer(
+        "🔎 <b>Предпросмотр поста</b>\nТак он будет выглядеть в канале. В канал пока ничего не отправлено.",
+        parse_mode="HTML", reply_markup=_rq_ctrl_kb(did))
+    REQ_DRAFTS[did] = {'id': did, 'text': custom_text, 'chat_id': m.chat.id,
+                       'post_msg_id': post_msg.message_id, 'ctrl_msg_id': ctrl.message_id}
+
+async def _rq_publish(d):
+    """Публикует пост и открывает новую сессию заявок. Старая сессия закрывается только после успешной отправки.
+    Возвращает (успех, текст админу)."""
+    channel_id = get_channel_id()
+    if not channel_id:
+        return False, "❌ CHANNEL_ID не задан в переменных окружения"
+    if not BOT_USERNAME:
+        return False, "❌ Имя бота ещё не определено, попробуй через пару секунд"
+    custom_text = d['text']
+    post_text = custom_text if custom_text else REQUEST_DEFAULT_TEXT
+    async with db_pool.acquire() as conn:
+        session_id = await conn.fetchval(
+            "INSERT INTO request_sessions (channel_chat_id, channel_message_id, title) "
+            "VALUES (NULL, NULL, $1) RETURNING id",
+            (custom_text[:100] if custom_text else "Заявки на трек")
+        )
+    deep_link = f"https://t.me/{BOT_USERNAME}?start=req_{session_id}"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📝 Подать заявку", url=deep_link)]])
+    try:
+        sent = await bot.send_message(channel_id, post_text, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM request_sessions WHERE id=$1", session_id)
+        return False, f"❌ Не удалось отправить пост в канал, предыдущая сессия не тронута: {e}"
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE request_sessions SET status='closed' WHERE status='active' AND id<>$1", session_id)
+        await conn.execute(
+            "UPDATE request_sessions SET channel_chat_id=$1, channel_message_id=$2 WHERE id=$3",
+            sent.chat.id, sent.message_id, session_id)
+    return True, (
+        f"✅ Пост опубликован (сессия #{session_id}).\n"
+        f"Заявки идут двумя путями:\n"
+        f"• кнопка «Подать заявку» под постом → личка с ботом;\n"
+        f"• комментарии под постом (если у канала есть обсуждалка).\n\n"
+        f"Собрать список — /requests"
+    )
+
+@dp.callback_query(F.data.startswith("rq_"))
+async def rq_callbacks(c: types.CallbackQuery, state: FSMContext):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer("❌", show_alert=True)
+        return
+    _, action, did = c.data.split("_", 2)
+    d = REQ_DRAFTS.get(did)
+    if not d:
+        await c.answer("⚠️ Черновик устарел (бот перезапускался). Запусти /askreq заново.", show_alert=True)
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    try:
+        if action == "edit":
+            await state.set_state(ReqDraftForm.waiting_text)
+            await state.update_data(did=did)
+            await c.answer()
+            await c.message.answer("✏️ Пришли новый текст поста (можно с HTML-разметкой). «-» вернёт текст по умолчанию.\nОтмена: /cancel")
+        elif action == "pub":
+            ok, msg_text = await _rq_publish(d)
+            if ok:
+                REQ_DRAFTS.pop(did, None)
+                await c.answer("Опубликовано")
+                try:
+                    await c.message.edit_text(msg_text)
+                except Exception:
+                    pass
+            else:
+                await c.answer(msg_text[:190], show_alert=True)
+        elif action == "cancel":
+            REQ_DRAFTS.pop(did, None)
+            await state.clear()
+            await c.answer("Отменено")
+            try:
+                await c.message.edit_text("✖️ Предпросмотр отменён, в канал ничего не отправлено.")
+            except Exception:
+                pass
+        else:
+            await c.answer()
+    except Exception as e:
+        logging.error(f"Ошибка в rq_callbacks: {e}")
+        await c.answer("❌ Ошибка", show_alert=True)
+
+@dp.message(ReqDraftForm.waiting_text, F.text & ~F.text.startswith("/"))
+async def rq_text_msg(m: types.Message, state: FSMContext):
+    if m.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    d = REQ_DRAFTS.get(data.get("did"))
+    if not d:
+        await state.clear()
+        await m.answer("⚠️ Черновик устарел. Запусти /askreq заново.")
+        return
+    new_text = _rq_body(m, False) if m.text.strip() != "-" else ""
+    try:
+        await bot.edit_message_text(
+            new_text or REQUEST_DEFAULT_TEXT, chat_id=d['chat_id'], message_id=d['post_msg_id'],
+            parse_mode="HTML", reply_markup=_rq_post_kb())
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await m.answer(f"❌ Не получилось (проверь HTML-разметку): {html.escape(str(e))}\nПришли текст ещё раз или /cancel", parse_mode="HTML")
+            return
+    d['text'] = new_text
+    await state.clear()
+    await m.answer("✅ Текст обновлён. Проверь пост выше и нажми «Опубликовать».")
+
 _MENU_TEXTS = set()
 for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang"):
     _MENU_TEXTS |= btn_all(_k)
@@ -2712,7 +2860,7 @@ _MENU_TEXTS.add("⭐️ Купить Stars")
 async def search(m: types.Message, state: FSMContext):
     cur = await state.get_state()
     if cur in (PlaylistForm.waiting_name, BroadcastForm.waiting_text, DonateForm.waiting_amount, RequestForm.waiting_text, BuyStarsForm.waiting_amount,
-               VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours):
+               VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours, ReqDraftForm.waiting_text):
         return
     q = m.text.strip()
     if not q: return
@@ -4664,59 +4812,14 @@ async def _request_limit_status(conn, session_id: int, user_id: int):
 
 @dp.message(Command("askreq"))
 async def ask_requests_cmd(m: types.Message):
-    """Опубликовать в канале пост-приглашение для заявок.
-    Использование: /askreq [текст поста]. Без аргумента — текст по умолчанию."""
+    """Предпросмотр поста-приглашения для заявок. Использование: /askreq [текст поста].
+    Без текста — текст по умолчанию. В канал публикуется после кнопки «Опубликовать»."""
     if m.from_user.id != ADMIN_ID:
         return
-    channel_id = get_channel_id()
-    if not channel_id:
+    if not get_channel_id():
         await m.answer("❌ CHANNEL_ID не задан в переменных окружения")
         return
-    args = m.text.split(maxsplit=1)
-    custom_text = args[1].strip() if len(args) > 1 else ""
-    post_text = custom_text if custom_text else REQUEST_DEFAULT_TEXT
-    if not BOT_USERNAME:
-        await m.answer("❌ Имя бота ещё не определено, попробуй через пару секунд")
-        return
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE request_sessions SET status='closed' WHERE status='active'"
-        )
-        session_id = await conn.fetchval(
-            "INSERT INTO request_sessions "
-            "(channel_chat_id, channel_message_id, title) "
-            "VALUES (NULL, NULL, $1) RETURNING id",
-            (custom_text[:100] if custom_text else "Заявки на трек")
-        )
-    deep_link = f"https://t.me/{BOT_USERNAME}?start=req_{session_id}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📝 Подать заявку", url=deep_link)]
-    ])
-    try:
-        sent = await bot.send_message(
-            channel_id, post_text, parse_mode="HTML", reply_markup=kb
-        )
-    except Exception as e:
-        async with db_pool.acquire() as conn:
-            await conn.execute(
-                "DELETE FROM request_sessions WHERE id=$1", session_id
-            )
-        await m.answer(f"❌ Не удалось отправить пост в канал: {html.escape(str(e))}")
-        return
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE request_sessions SET channel_chat_id=$1, channel_message_id=$2 "
-            "WHERE id=$3",
-            sent.chat.id, sent.message_id, session_id
-        )
-    await m.answer(
-        f"✅ Пост опубликован (сессия #{session_id}).\n"
-        f"Заявки идут двумя путями:\n"
-        f"• кнопка «Подать заявку» под постом → личка с ботом;\n"
-        f"• комментарии под постом (если у канала есть обсуждалка).\n\n"
-        f"Собрать список — /requests",
-        parse_mode="HTML"
-    )
+    await _rq_show(m, _rq_body(m, True))
 
 @dp.message(F.is_automatic_forward, F.forward_from_chat)
 async def request_thread_anchor(m: types.Message):
