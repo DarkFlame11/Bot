@@ -1941,10 +1941,13 @@ async def apl(c: types.CallbackQuery):
         pid, tid = int(p[1]), int(p[2])
         pool = await get_db()
         async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO playlist_tracks (playlist_id, track_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                pid, tid
-            )
+            ok = await conn.fetchval(
+                "INSERT INTO playlist_tracks (playlist_id, track_id) SELECT $1, id FROM tracks WHERE id = $2 "
+                "ON CONFLICT DO NOTHING RETURNING 1", pid, tid)
+            gone = not ok and not await conn.fetchval("SELECT 1 FROM tracks WHERE id=$1", tid)
+        if gone:
+            await c.answer(tr(c.from_user.id, "not_found"), show_alert=True)
+            return
         await c.answer(tr(c.from_user.id, "pl_added"))
         try: await c.message.delete()
         except: pass
@@ -2009,10 +2012,13 @@ async def fav(c: types.CallbackQuery):
         tid = int(c.data.split("_")[1])
         pool = await get_db()
         async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO favorites (user_id, track_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                c.from_user.id, tid
-            )
+            ok = await conn.fetchval(
+                "INSERT INTO favorites (user_id, track_id) SELECT $1, id FROM tracks WHERE id = $2 "
+                "ON CONFLICT DO NOTHING RETURNING 1", c.from_user.id, tid)
+            gone = not ok and not await conn.fetchval("SELECT 1 FROM tracks WHERE id=$1", tid)
+        if gone:
+            await c.answer(tr(c.from_user.id, "not_found"), show_alert=True)
+            return
         await c.answer(tr(c.from_user.id, "fav_added"))
         try:
             await c.message.edit_reply_markup(reply_markup=await track_keyboard(tid, c.from_user.id))
@@ -2613,6 +2619,11 @@ async def _vd_publish(d):
         return False, "❌ Нужно минимум 2 трека"
     vote_type, period, hours = d['vote_type'], d['period'], d['hours']
     async with db_pool.acquire() as conn:
+        alive = {r['id'] for r in await conn.fetch("SELECT id FROM tracks WHERE id = ANY($1::int[])", [t['id'] for t in tracks])}
+        if len(alive) < len(tracks):
+            d['tracks'] = [t for t in tracks if t['id'] in alive]
+            await _vd_refresh(d)
+            return False, "⚠️ Часть треков уже удалена из базы — я убрал их из списка. Проверь предпросмотр и опубликуй снова."
         existing = await conn.fetchval(
             "SELECT id FROM vote_sessions WHERE vote_type=$1 AND period=$2 AND status='active'",
             vote_type, period
