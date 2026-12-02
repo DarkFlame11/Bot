@@ -3330,8 +3330,8 @@ async def _mg_fetch(query: str, page: int):
                     return [], 0, 0
                 where_expr, score_expr, params, p = _search_query_parts(var, wordstart=False)
                 sql = (
-                    f"SELECT id, title, artist, plays, is_bass, COUNT(*) OVER() AS total FROM ("
-                    f"  SELECT id, title, artist, plays, is_bass, ({score_expr}) AS score "
+                    f"SELECT id, title, artist, plays, is_bass, created_at, COUNT(*) OVER() AS total FROM ("
+                    f"  SELECT id, title, artist, plays, is_bass, created_at, ({score_expr}) AS score "
                     f"  FROM tracks WHERE {where_expr}"
                     f") sub ORDER BY score DESC, plays DESC NULLS LAST, id DESC "
                     f"LIMIT ${p} OFFSET ${p + 1}"
@@ -3339,7 +3339,7 @@ async def _mg_fetch(query: str, page: int):
                 rows = await conn.fetch(sql, *params, MG_PAGE, offset)
             else:
                 rows = await conn.fetch(
-                    "SELECT id, title, artist, plays, is_bass, COUNT(*) OVER() AS total FROM tracks "
+                    "SELECT id, title, artist, plays, is_bass, created_at, COUNT(*) OVER() AS total FROM tracks "
                     "ORDER BY id DESC LIMIT $1 OFFSET $2", MG_PAGE, offset
                 )
             if rows:
@@ -3356,26 +3356,20 @@ async def _mg_render(key: str, page: int):
     if not rows:
         return head + "\n\n😕 Ничего не найдено", InlineKeyboardMarkup(inline_keyboard=[])
     pages = (total + MG_PAGE - 1) // MG_PAGE
-    first = page * MG_PAGE
-    lines = []
-    for n, r in enumerate(rows, start=first + 1):
-        lines.append(
-            f"<b>{n}.</b> {html.escape(format_track(r['artist'], r['title']))}{' 🔊' if r['is_bass'] else ''}\n"
-            f"      <code>#{r['id']}</code> · 🎧 {r['plays'] or 0}"
+    blocks = []
+    for i, r in enumerate(rows):
+        added = _to_local_date(r['created_at']).strftime('%d.%m.%y') if r['created_at'] else "—"
+        blocks.append(
+            f"{DIGITS[i]} <b>{html.escape(format_track(r['artist'], r['title']))}</b>{' 🔊' if r['is_bass'] else ''}\n"
+            f"<code>#{r['id']}</code> · 🎧 {r['plays'] or 0} · {added}"
         )
     text = (
         f"{head}\n"
-        f"Найдено: <b>{total}</b> · стр. {page + 1}/{pages}\n"
-        "━━━━━━━━━━━━━━\n"
-        + "\n".join(lines)
-        + "\n━━━━━━━━━━━━━━\n<i>🗑 N — удалить · 🔊 N — вкл/выкл раздел «Бас»</i>"
+        f"Всего: <b>{total}</b> · стр. {page + 1}/{pages}\n\n"
+        + "\n\n".join(blocks)
+        + "\n\n<i>👇🏼 Нажми на номер — откроется карточка трека (бас, удаление, прослушать)</i>"
     )
-    dels = [InlineKeyboardButton(text=f"🗑 {n}", callback_data=f"mg_d_{key}_{page}_{r['id']}")
-            for n, r in enumerate(rows, start=first + 1)]
-    kb_rows = [dels[k:k + 5] for k in range(0, len(dels), 5)]
-    bass_btns = [InlineKeyboardButton(text=f"🔊 {n}", callback_data=f"mg_b_{key}_{page}_{r['id']}")
-                 for n, r in enumerate(rows, start=first + 1)]
-    kb_rows += [bass_btns[k:k + 5] for k in range(0, len(bass_btns), 5)]
+    kb_rows = num_buttons_cb([f"mg_o_{key}_{page}_{r['id']}" for r in rows])
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="◀️", callback_data=f"mg_p_{key}_{page - 1}"))
@@ -3384,6 +3378,36 @@ async def _mg_render(key: str, page: int):
         nav.append(InlineKeyboardButton(text="▶️", callback_data=f"mg_p_{key}_{page + 1}"))
     kb_rows.append(nav)
     return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+def num_buttons_cb(cbs):
+    b = [InlineKeyboardButton(text=DIGITS[i], callback_data=cb) for i, cb in enumerate(cbs)]
+    return [b[k:k + 5] for k in range(0, len(b), 5)]
+
+async def _mg_card(key: str, page: int, tid: int):
+    """Карточка одного трека. None — трек уже удалён."""
+    async with db_pool.acquire() as conn:
+        r = await conn.fetchrow(
+            "SELECT id, title, artist, plays, is_bass, created_at FROM tracks WHERE id=$1", tid)
+        favs = await conn.fetchval("SELECT COUNT(*) FROM favorites WHERE track_id=$1", tid) if r else 0
+    if not r:
+        return None
+    added = _to_local_date(r['created_at']).strftime('%d.%m.%Y') if r['created_at'] else "—"
+    text = (
+        f"🎵 <b>{html.escape(format_track(r['artist'], r['title']))}</b>\n\n"
+        f"🆔 <code>#{r['id']}</code>\n"
+        f"🎧 Прослушиваний: <b>{r['plays'] or 0}</b>\n"
+        f"❤️ В избранном у: <b>{favs}</b>\n"
+        f"📅 Добавлен: {added}\n"
+        f"🔊 Раздел «Бас»: <b>{'да' if r['is_bass'] else 'нет'}</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔇 Убрать из «Бас»" if r['is_bass'] else "🔊 Добавить в «Бас»",
+                              callback_data=f"mg_b_{key}_{page}_{tid}")],
+        [InlineKeyboardButton(text="🎧 Послушать", callback_data=f"mg_l_{key}_{page}_{tid}"),
+         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"mg_d_{key}_{page}_{tid}")],
+        [InlineKeyboardButton(text="↩️ К списку", callback_data=f"mg_p_{key}_{page}")],
+    ])
+    return text, kb
 
 @dp.message(Command("mg"))
 async def mg_cmd(m: types.Message):
@@ -3425,7 +3449,7 @@ async def mg_callbacks(c: types.CallbackQuery):
             else:
                 kb = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"mg_y_{key}_{page}_{tid}"),
-                    InlineKeyboardButton(text="↩️ Отмена", callback_data=f"mg_p_{key}_{page}"),
+                    InlineKeyboardButton(text="↩️ Отмена", callback_data=f"mg_o_{key}_{page}_{tid}"),
                 ]])
                 await c.message.edit_text(
                     f"🗑 <b>Удалить трек?</b>\n\n<b>{html.escape(format_track(r['artist'], r['title']))}</b>\n"
@@ -3434,12 +3458,32 @@ async def mg_callbacks(c: types.CallbackQuery):
                 )
                 await c.answer()
                 return
-        elif action == "b":    # переключить «Бас»
+        elif action in ("o", "b", "l"):    # карточка / бас / послушать
             tid = int(parts[4])
-            async with db_pool.acquire() as conn:
-                now = await conn.fetchval(
-                    "UPDATE tracks SET is_bass = NOT COALESCE(is_bass, FALSE) WHERE id=$1 RETURNING is_bass", tid)
-            await c.answer("🔊 Добавлен в «Бас»" if now else ("🔇 Убран из «Бас»" if now is not None else "❌ Трек удалён"))
+            if action == "b":
+                async with db_pool.acquire() as conn:
+                    now = await conn.fetchval(
+                        "UPDATE tracks SET is_bass = NOT COALESCE(is_bass, FALSE) WHERE id=$1 RETURNING is_bass", tid)
+                await c.answer("🔊 Добавлен в «Бас»" if now else ("🔇 Убран из «Бас»" if now is not None else "❌ Трек удалён"))
+            elif action == "l":
+                async with db_pool.acquire() as conn:
+                    fid = await conn.fetchval("SELECT file_id FROM tracks WHERE id=$1", tid)
+                if fid:
+                    await c.message.answer_audio(fid)
+                await c.answer()
+                return
+            card = await _mg_card(key, page, tid)
+            if card:
+                try:
+                    await c.message.edit_text(card[0], reply_markup=card[1], parse_mode="HTML")
+                except Exception as e:
+                    if "not modified" not in str(e).lower():
+                        raise
+                if action == "o":
+                    await c.answer()
+                return
+            if action == "o":
+                await c.answer("❌ Трек уже удалён", show_alert=True)
         elif action == "y":    # удалить
             tid = int(parts[4])
             async with db_pool.acquire() as conn:
