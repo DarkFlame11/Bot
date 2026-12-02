@@ -144,6 +144,13 @@ STR = {
     # reply-меню
     "b_search": "🔍 Поиск", "b_random": "🎲 Случайный", "b_top": "🔥 Топ", "b_new": "🆕 Новое",
     "b_fav": "❤️ Избранное", "b_pl": "📋 Список Плейлистов", "b_donate": "💝 Донат", "b_lang": "🌐 Язык",
+    "b_hist": "🕘 Недавнее", "b_foryou": "✨ Для тебя", "b_bass": "🔊 Бас",
+    "hist_head": "🕘 <b>Недавно слушал</b>", "hist_none": "🕘 Пока пусто — включи любой трек, и он появится здесь.",
+    "foryou_head": "✨ <b>Для тебя</b>\n<i>Подборка по твоим прослушиваниям и избранному</i>",
+    "foryou_cold": "💡 Послушай несколько треков и добавь любимые в ❤️ — подборка станет точнее. Пока показываю популярное.",
+    "foryou_none": "😕 Пока нечего предложить — ты уже слушал всё, что есть.", "foryou_more": "🔄 Другие",
+    "bass_head": "🔊 <b>Бас</b> · {mode}", "bass_none": "🔊 Раздел «Бас» пока пуст — скоро здесь появятся треки.",
+    "bass_top": "🔥 Топ", "bass_new": "🆕 Новое", "bass_rnd": "🎲 Случайный бас",
     "placeholder": "🔍 Название трека или исполнитель…",
     # подписка
     "gate_text": "🔒 Доступ к боту только для подписчиков канала <b>{title}</b>.\n\nПодпишись и нажми «Я подписался» — и сразу продолжим.",
@@ -269,6 +276,13 @@ STR = {
     "err": "❌ Error",
     "b_search": "🔍 Search", "b_random": "🎲 Random", "b_top": "🔥 Top", "b_new": "🆕 New",
     "b_fav": "❤️ Favorites", "b_pl": "📋 Playlists", "b_donate": "💝 Donate", "b_lang": "🌐 Language",
+    "b_hist": "🕘 Recent", "b_foryou": "✨ For you", "b_bass": "🔊 Bass",
+    "hist_head": "🕘 <b>Recently played</b>", "hist_none": "🕘 Nothing yet — play any track and it will show up here.",
+    "foryou_head": "✨ <b>For you</b>\n<i>Picked from your listening and favorites</i>",
+    "foryou_cold": "💡 Listen to a few tracks and add favorites with ❤️ — picks get more accurate. Showing popular tracks for now.",
+    "foryou_none": "😕 Nothing to suggest yet — you've already played everything.", "foryou_more": "🔄 Others",
+    "bass_head": "🔊 <b>Bass</b> · {mode}", "bass_none": "🔊 The Bass section is empty for now — tracks are coming soon.",
+    "bass_top": "🔥 Top", "bass_new": "🆕 New", "bass_rnd": "🎲 Random bass",
     "placeholder": "🔍 Track title or artist…",
     "gate_text": "🔒 The bot is only for subscribers of the channel <b>{title}</b>.\n\nSubscribe and tap “I subscribed” — and we'll continue right away.",
     "gate_title": "our channel", "gate_open": "📢 Open channel", "gate_done": "✅ I subscribed",
@@ -778,6 +792,8 @@ async def init_db():
         except Exception as e:
             HAY_SQL = _HAY_EXPR
             logging.warning(f"Быстрый поиск недоступен, считаем на лету: {e}")
+        await conn.execute("ALTER TABLE tracks ADD COLUMN IF NOT EXISTS is_bass BOOLEAN DEFAULT FALSE")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_tracks_bass ON tracks (id) WHERE is_bass")
         await conn.execute(
             "ALTER TABLE vote_sessions ADD COLUMN IF NOT EXISTS closes_at TIMESTAMP"
         )
@@ -879,6 +895,8 @@ def get_menu(uid) -> ReplyKeyboardMarkup:
         [t("b_search"), t("b_random")],
         [t("b_top"), t("b_new")],
         [t("b_fav"), t("b_pl")],
+        [t("b_hist"), t("b_foryou")],
+        [t("b_bass")],
         [t("b_donate"), t("b_lang")],
     ], resize_keyboard=True, input_field_placeholder=tr(uid, "placeholder"))
 
@@ -1526,16 +1544,22 @@ async def notify_missed_found(track_id: int, artist: str, title: str):
     except Exception as e:
         logging.warning(f"notify_missed_found: {e}")
 
+_BASS_TAG_RE = re.compile(r"#(bass|bassboosted|басс?)\b", re.IGNORECASE)
+
+def _caption_is_bass(m: types.Message) -> bool:
+    return bool(_BASS_TAG_RE.search((m.caption or "")))
+
 @dp.channel_post(F.audio)
 async def save_track(m: types.Message):
     t = m.audio.title or "Unknown"
     a = m.audio.performer or "Unknown"
     f = m.audio.file_id
+    bass = _caption_is_bass(m)
     try:
         async with db_pool.acquire() as conn:
             new_id = await conn.fetchval(
-                "INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id",
-                t, a, f
+                "INSERT INTO tracks (title, artist, file_id, is_bass) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id",
+                t, a, f, bass
             )
         if new_id:
             asyncio.create_task(notify_missed_found(new_id, a, t))
@@ -1561,8 +1585,8 @@ async def imp_track(m: types.Message):
             if await conn.fetchval("SELECT 1 FROM tracks WHERE file_id=$1", f):
                 await m.answer("⚠️ Уже есть")
                 return
-            new_id = await conn.fetchval("INSERT INTO tracks (title, artist, file_id) VALUES ($1, $2, $3) RETURNING id", t, a, f)
-            await m.answer(f"✅ Сохранено: {a} — {t}")
+            new_id = await conn.fetchval("INSERT INTO tracks (title, artist, file_id, is_bass) VALUES ($1, $2, $3, $4) RETURNING id", t, a, f, _caption_is_bass(m))
+            await m.answer(f"✅ Сохранено: {a} — {t}" + (" · 🔊 Бас" if _caption_is_bass(m) else ""))
             if new_id:
                 asyncio.create_task(notify_missed_found(new_id, a, t))
         except Exception as e:
@@ -1741,6 +1765,142 @@ async def top_period_cb(c: types.CallbackQuery):
     except Exception as e:
         logging.error(f"Ошибка в top_period_cb: {e}")
         await c.answer(tr(c.from_user.id, "err"), show_alert=True)
+
+# --- НЕДАВНЕЕ / ДЛЯ ТЕБЯ / БАС ---
+@dp.message(F.text.in_(btn_all("b_hist")))
+async def hist_cmd(m: types.Message):
+    uid = m.from_user.id
+    try:
+        async with db_pool.acquire() as conn:
+            res = await conn.fetch(
+                "SELECT t.id, t.title, t.artist, MAX(p.played_at) AS last FROM track_plays p "
+                "JOIN tracks t ON t.id = p.track_id WHERE p.user_id = $1 "
+                "GROUP BY t.id, t.title, t.artist ORDER BY last DESC LIMIT 10", uid)
+        if not res:
+            await m.answer(tr(uid, "hist_none"))
+            return
+        lines = [track_line(i, r['artist'], r['title'], extra=f"<i>{_to_local_date(r['last']).strftime('%d.%m')}</i>")
+                 for i, r in enumerate(res)]
+        await m.answer(tr(uid, "hist_head") + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"),
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=num_buttons([r['id'] for r in res])),
+                       parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Ошибка в hist_cmd: {e}")
+
+FOR_YOU_SQL = """
+WITH mine AS (
+    SELECT track_id, 3 AS w FROM favorites WHERE user_id = $1
+    UNION ALL
+    SELECT track_id, 1 AS w FROM track_plays
+    WHERE user_id = $1 AND played_at >= CURRENT_TIMESTAMP - INTERVAL '120 days'
+), mine_w AS (
+    SELECT track_id, SUM(w) AS w FROM mine GROUP BY track_id
+), art AS (
+    SELECT lower(t.artist) AS a, SUM(m.w) AS w FROM mine_w m JOIN tracks t ON t.id = m.track_id
+    WHERE t.artist IS NOT NULL AND t.artist NOT LIKE '@%' AND lower(t.artist) NOT IN ('unknown', '')
+    GROUP BY 1
+), peers AS (
+    SELECT p.user_id, COUNT(DISTINCT p.track_id) AS c FROM track_plays p
+    JOIN mine_w m ON m.track_id = p.track_id
+    WHERE p.user_id IS NOT NULL AND p.user_id <> $1
+    GROUP BY p.user_id ORDER BY c DESC LIMIT 200
+), co AS (
+    SELECT p.track_id, SUM(pe.c) AS s FROM track_plays p JOIN peers pe ON pe.user_id = p.user_id
+    GROUP BY p.track_id
+), played AS (
+    SELECT track_id FROM track_plays WHERE user_id = $1 AND played_at >= CURRENT_TIMESTAMP - INTERVAL '30 days'
+    UNION SELECT track_id FROM favorites WHERE user_id = $1
+)
+SELECT t.id, t.title, t.artist,
+       COALESCE(a.w, 0) * 2.0 + COALESCE(co.s, 0) * 1.0 + LN(1 + COALESCE(t.plays, 0)) AS score
+FROM tracks t
+LEFT JOIN art a ON a.a = lower(t.artist)
+LEFT JOIN co ON co.track_id = t.id
+WHERE t.id NOT IN (SELECT track_id FROM played)
+ORDER BY score DESC, t.id DESC
+LIMIT 30
+"""
+
+async def _foryou_show(uid: int, target, edit: bool = False):
+    async with db_pool.acquire() as conn:
+        n = await conn.fetchval(
+            "SELECT (SELECT COUNT(*) FROM track_plays WHERE user_id=$1) + (SELECT COUNT(*) FROM favorites WHERE user_id=$1)", uid)
+        rows = await conn.fetch(FOR_YOU_SQL, uid)
+    if not rows:
+        text, kb = tr(uid, "foryou_none"), None
+    else:
+        pick = sorted(random.sample(list(rows), min(10, len(rows))), key=lambda r: -float(r['score']))
+        lines = [track_line(i, r['artist'], r['title']) for i, r in enumerate(pick)]
+        text = (tr(uid, "foryou_head") + ("\n\n" + tr(uid, "foryou_cold") if (n or 0) < 3 else "")
+                + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"))
+        kb_rows = num_buttons([r['id'] for r in pick])
+        kb_rows.append([InlineKeyboardButton(text=tr(uid, "foryou_more"), callback_data="fy_more")])
+        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await target.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    else:
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
+
+@dp.message(F.text.in_(btn_all("b_foryou")))
+async def foryou_cmd(m: types.Message):
+    try:
+        await _foryou_show(m.from_user.id, m)
+    except Exception as e:
+        logging.error(f"Ошибка в foryou_cmd: {e}")
+
+@dp.callback_query(F.data == "fy_more")
+async def foryou_more_cb(c: types.CallbackQuery):
+    try:
+        await _foryou_show(c.from_user.id, c.message, edit=True)
+        await c.answer()
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            await c.answer()
+        else:
+            logging.error(f"Ошибка в foryou_more_cb: {e}")
+            await c.answer(tr(c.from_user.id, "err"), show_alert=True)
+
+async def _bass_view(uid: int, mode: str):
+    order = "created_at DESC, id DESC" if mode == "new" else "plays DESC NULLS LAST, id DESC"
+    async with db_pool.acquire() as conn:
+        res = await conn.fetch(f"SELECT id, title, artist, plays FROM tracks WHERE is_bass ORDER BY {order} LIMIT 10")
+    if not res:
+        return tr(uid, "bass_none"), None
+    lines = [track_line(i, r['artist'], r['title'], extra=f"🎧 {r['plays'] or 0}") for i, r in enumerate(res)]
+    head = tr(uid, "bass_head", mode=tr(uid, "bass_new" if mode == "new" else "bass_top"))
+    kb_rows = num_buttons([r['id'] for r in res])
+    kb_rows.append([
+        InlineKeyboardButton(text=tr(uid, "bass_top"), callback_data="bass_top"),
+        InlineKeyboardButton(text=tr(uid, "bass_new"), callback_data="bass_new"),
+    ])
+    kb_rows.append([InlineKeyboardButton(text=tr(uid, "bass_rnd"), callback_data="bass_rnd")])
+    return head + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+@dp.message(F.text.in_(btn_all("b_bass")))
+async def bass_cmd(m: types.Message):
+    try:
+        text, kb = await _bass_view(m.from_user.id, "top")
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Ошибка в bass_cmd: {e}")
+
+@dp.callback_query(F.data.in_({"bass_top", "bass_new"}))
+async def bass_mode_cb(c: types.CallbackQuery):
+    try:
+        text, kb = await _bass_view(c.from_user.id, c.data[5:])
+        try:
+            await c.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                raise
+        await c.answer()
+    except Exception as e:
+        logging.error(f"Ошибка в bass_mode_cb: {e}")
+        await c.answer(tr(c.from_user.id, "err"), show_alert=True)
+
+@dp.callback_query(F.data == "bass_rnd")
+async def bass_rnd_cb(c: types.CallbackQuery):
+    await _send_random_track(c, c.from_user.id, "is_bass")
 
 @dp.message(F.text.in_(btn_all("b_new")))
 async def new_tracks(m: types.Message):
@@ -2971,7 +3131,7 @@ async def _suggest_tracks(query: str, limit: int = 5):
         return []
 
 _MENU_TEXTS = set()
-for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang"):
+for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang", "b_hist", "b_foryou", "b_bass"):
     _MENU_TEXTS |= btn_all(_k)
 _MENU_TEXTS.add("⭐️ Купить Stars")
 
@@ -3170,8 +3330,8 @@ async def _mg_fetch(query: str, page: int):
                     return [], 0, 0
                 where_expr, score_expr, params, p = _search_query_parts(var, wordstart=False)
                 sql = (
-                    f"SELECT id, title, artist, plays, COUNT(*) OVER() AS total FROM ("
-                    f"  SELECT id, title, artist, plays, ({score_expr}) AS score "
+                    f"SELECT id, title, artist, plays, is_bass, COUNT(*) OVER() AS total FROM ("
+                    f"  SELECT id, title, artist, plays, is_bass, ({score_expr}) AS score "
                     f"  FROM tracks WHERE {where_expr}"
                     f") sub ORDER BY score DESC, plays DESC NULLS LAST, id DESC "
                     f"LIMIT ${p} OFFSET ${p + 1}"
@@ -3179,7 +3339,7 @@ async def _mg_fetch(query: str, page: int):
                 rows = await conn.fetch(sql, *params, MG_PAGE, offset)
             else:
                 rows = await conn.fetch(
-                    "SELECT id, title, artist, plays, COUNT(*) OVER() AS total FROM tracks "
+                    "SELECT id, title, artist, plays, is_bass, COUNT(*) OVER() AS total FROM tracks "
                     "ORDER BY id DESC LIMIT $1 OFFSET $2", MG_PAGE, offset
                 )
             if rows:
@@ -3200,7 +3360,7 @@ async def _mg_render(key: str, page: int):
     lines = []
     for n, r in enumerate(rows, start=first + 1):
         lines.append(
-            f"<b>{n}.</b> {html.escape(format_track(r['artist'], r['title']))}\n"
+            f"<b>{n}.</b> {html.escape(format_track(r['artist'], r['title']))}{' 🔊' if r['is_bass'] else ''}\n"
             f"      <code>#{r['id']}</code> · 🎧 {r['plays'] or 0}"
         )
     text = (
@@ -3208,11 +3368,14 @@ async def _mg_render(key: str, page: int):
         f"Найдено: <b>{total}</b> · стр. {page + 1}/{pages}\n"
         "━━━━━━━━━━━━━━\n"
         + "\n".join(lines)
-        + "\n━━━━━━━━━━━━━━\n<i>🗑 N — удалить трек с этим номером</i>"
+        + "\n━━━━━━━━━━━━━━\n<i>🗑 N — удалить · 🔊 N — вкл/выкл раздел «Бас»</i>"
     )
     dels = [InlineKeyboardButton(text=f"🗑 {n}", callback_data=f"mg_d_{key}_{page}_{r['id']}")
             for n, r in enumerate(rows, start=first + 1)]
     kb_rows = [dels[k:k + 5] for k in range(0, len(dels), 5)]
+    bass_btns = [InlineKeyboardButton(text=f"🔊 {n}", callback_data=f"mg_b_{key}_{page}_{r['id']}")
+                 for n, r in enumerate(rows, start=first + 1)]
+    kb_rows += [bass_btns[k:k + 5] for k in range(0, len(bass_btns), 5)]
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="◀️", callback_data=f"mg_p_{key}_{page - 1}"))
@@ -3271,6 +3434,12 @@ async def mg_callbacks(c: types.CallbackQuery):
                 )
                 await c.answer()
                 return
+        elif action == "b":    # переключить «Бас»
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                now = await conn.fetchval(
+                    "UPDATE tracks SET is_bass = NOT COALESCE(is_bass, FALSE) WHERE id=$1 RETURNING is_bass", tid)
+            await c.answer("🔊 Добавлен в «Бас»" if now else ("🔇 Убран из «Бас»" if now is not None else "❌ Трек удалён"))
         elif action == "y":    # удалить
             tid = int(parts[4])
             async with db_pool.acquire() as conn:
