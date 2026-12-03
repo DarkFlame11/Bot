@@ -18,7 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.enums import ChatAction
-from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery, BotCommand, InlineQueryResultCachedAudio, InlineQueryResultsButton, MenuButtonWebApp, WebAppInfo
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery, BotCommand, BotCommandScopeChat, InlineQueryResultCachedAudio, InlineQueryResultsButton, MenuButtonWebApp, WebAppInfo
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 
@@ -5506,6 +5506,44 @@ async def main():
         ])
     except Exception as e:
         logging.warning(f"Не удалось установить список команд: {e}")
+
+    # Расширенный список команд — только для админа (обычные пользователи видят одну /start)
+    if ADMIN_ID:
+        try:
+            C = lambda c, d: BotCommand(command=c, description=d)
+            await bot.set_my_commands([
+                C("start", "🏠 Главное меню"),
+                C("startday", "🗳 Голосование: трек дня [часов]"),
+                C("startweek", "🗳 Голосование: трек недели [часов]"),
+                C("startbass", "🔊 Голосование: бас недели [часов]"),
+                C("startartist", "🎤 Голосование по исполнителю: имя [часов]"),
+                C("closeday", "🏁 Закрыть голосование дня"),
+                C("closeweek", "🏁 Закрыть голосование недели"),
+                C("closebass", "🏁 Закрыть бас недели"),
+                C("closeartist", "🏁 Закрыть голосование по исполнителю"),
+                C("votestatus", "📈 Идущие голосования"),
+                C("refreshvote", "🔄 Обновить пост голосования в канале"),
+                C("mg", "🛠 Менеджер треков: бас, удаление [поиск]"),
+                C("missed", "🔎 Что искали, но не нашли"),
+                C("findartist", "🕵️ Проверить поиск исполнителя"),
+                C("stats", "📊 Статистика бота"),
+                C("topusers", "🏆 Самые активные пользователи"),
+                C("dbsize", "💾 Размер базы и бэкап (восстановить: файл с подписью /restore)"),
+                C("askreq", "📝 Пост-приглашение для заявок (с предпросмотром)"),
+                C("requests", "📋 Заявки на треки"),
+                C("closereq", "🔒 Закрыть сессию заявок"),
+                C("clearreq", "🧹 Очистить заявки"),
+                C("broadcast", "📢 Рассылка всем"),
+                C("block", "⛔ Заблокировать пользователя"),
+                C("unblock", "✅ Разблокировать пользователя"),
+                C("starorders", "⭐ Заказы за Stars"),
+                C("checkchannel", "🩺 Проверка канала и прав бота"),
+                C("testalert", "🚨 Проверить оповещение об ошибке"),
+                C("cancel", "↩️ Отменить текущее действие"),
+            ], scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            logging.info("✅ Список команд админа установлен")
+        except Exception as e:
+            logging.warning(f"Не удалось установить список команд админа: {e}")
 
     full_url = webhook_url.rstrip("/") + WEBHOOK_PATH
     try:
