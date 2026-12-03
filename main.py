@@ -1630,7 +1630,7 @@ async def _send_random_track(target, user_id: int, query: str = ""):
 
 @dp.message(F.text.in_(btn_all("b_random")))
 async def rnd(m: types.Message):
-    await _send_random_track(m, m.from_user.id)
+    await _send_random_track(m, m.from_user.id, "NOT COALESCE(is_bass, FALSE)")
 
 @dp.message(F.text.in_(btn_all("b_search")))
 async def sb(m: types.Message, state: FSMContext):
@@ -1669,12 +1669,12 @@ async def _top_rows(period: str):
         if interval is None:
             return await conn.fetch(
                 "SELECT id, artist, title, plays AS cnt FROM tracks "
-                "WHERE plays > 0 ORDER BY plays DESC, id LIMIT 10"
+                "WHERE plays > 0 AND NOT COALESCE(is_bass, FALSE) ORDER BY plays DESC, id LIMIT 10"
             )
         return await conn.fetch(
             f"SELECT t.id, t.artist, t.title, COUNT(*) AS cnt "
             f"FROM track_plays p JOIN tracks t ON t.id = p.track_id "
-            f"WHERE p.played_at >= CURRENT_TIMESTAMP - INTERVAL '{interval}' "
+            f"WHERE p.played_at >= CURRENT_TIMESTAMP - INTERVAL '{interval}' AND NOT COALESCE(t.is_bass, FALSE) "
             f"GROUP BY t.id, t.artist, t.title "
             f"ORDER BY cnt DESC, t.id LIMIT 10"
         )
@@ -1816,7 +1816,7 @@ SELECT t.id, t.title, t.artist,
 FROM tracks t
 LEFT JOIN art a ON a.a = lower(t.artist)
 LEFT JOIN co ON co.track_id = t.id
-WHERE t.id NOT IN (SELECT track_id FROM played)
+WHERE t.id NOT IN (SELECT track_id FROM played) AND NOT COALESCE(t.is_bass, FALSE)
 ORDER BY score DESC, t.id DESC
 LIMIT 30
 """
@@ -1907,7 +1907,7 @@ async def new_tracks(m: types.Message):
     try:
         async with db_pool.acquire() as conn:
             res = await conn.fetch(
-                "SELECT id, title, artist, created_at FROM tracks ORDER BY created_at DESC LIMIT 10"
+                "SELECT id, title, artist, created_at FROM tracks WHERE NOT COALESCE(is_bass, FALSE) ORDER BY created_at DESC LIMIT 10"
             )
         if not res:
             await m.answer(tr(m.from_user.id, "new_none"))
@@ -2224,16 +2224,17 @@ async def rec_cmd(c: types.CallbackQuery):
         tid = int(c.data.split("_")[1])
         pool = await get_db()
         async with pool.acquire() as conn:
-            track = await conn.fetchrow("SELECT id, title, artist FROM tracks WHERE id=$1", tid)
+            track = await conn.fetchrow("SELECT id, title, artist, COALESCE(is_bass, FALSE) AS is_bass FROM tracks WHERE id=$1", tid)
             if not track:
                 await c.answer(tr(c.from_user.id, "not_found"), show_alert=True)
                 return
+            cls = "COALESCE(is_bass, FALSE) = " + ("TRUE" if track['is_bass'] else "FALSE")
             recs = []
             artist = track['artist']
             if artist and not artist.startswith('@') and artist not in ('Unknown', ''):
                 recs = list(await conn.fetch(
                     "SELECT id, title, artist FROM tracks "
-                    "WHERE artist ILIKE $1 AND id != $2 ORDER BY plays DESC LIMIT 5",
+                    f"WHERE artist ILIKE $1 AND id != $2 AND {cls} ORDER BY plays DESC LIMIT 5",
                     artist, tid
                 ))
             if len(recs) < 5:
@@ -2242,7 +2243,7 @@ async def rec_cmd(c: types.CallbackQuery):
                 placeholders = ', '.join(f'${i + 1}' for i in range(len(exclude)))
                 top = list(await conn.fetch(
                     f"SELECT id, title, artist FROM tracks "
-                    f"WHERE id NOT IN ({placeholders}) "
+                    f"WHERE id NOT IN ({placeholders}) AND {cls} "
                     f"ORDER BY plays DESC LIMIT ${len(exclude) + 1}",
                     *exclude, need
                 ))
@@ -2641,21 +2642,25 @@ async def _smart_pick(conn, vote_type: str, limit: int):
     • не больше ~30% треков одного исполнителя, без дублей по названию;
     • 1–2 места под свежие добавления.
     Возвращает (список треков, пояснение для админа)."""
-    days = VOTE_RECENT_DAYS.get(vote_type, 7)
+    is_bass_vote = vote_type == 'bass'
+    pool_cond = "COALESCE(t.is_bass, FALSE)" if is_bass_vote else "NOT COALESCE(t.is_bass, FALSE)"
+    pool_cond0 = pool_cond.replace("t.", "")
+    kinds = "('bass')" if is_bass_vote else "('day', 'week')"
+    days = VOTE_RECENT_DAYS.get('week' if is_bass_vote else vote_type, 7)
     since = datetime.datetime.utcnow() - datetime.timedelta(days=days)
     fresh_since = datetime.datetime.utcnow() - datetime.timedelta(days=VOTE_FRESH_DAYS)
     excl_rows = await conn.fetch(
-        """
+        f"""
         SELECT w.track_id FROM (
             SELECT (SELECT v.track_id FROM votes v WHERE v.session_id = s.id
                     GROUP BY v.track_id ORDER BY COUNT(*) DESC, v.track_id LIMIT 1) AS track_id
             FROM vote_sessions s
-            WHERE s.status <> 'active' AND s.vote_type IN ('day', 'week')
+            WHERE s.status <> 'active' AND s.vote_type IN {kinds}
             ORDER BY s.id DESC LIMIT $1
         ) w WHERE w.track_id IS NOT NULL
         UNION
         SELECT vc.track_id FROM vote_candidates vc JOIN vote_sessions s ON s.id = vc.session_id
-        WHERE s.status = 'active' AND s.vote_type IN ('day', 'week')
+        WHERE s.status = 'active' AND s.vote_type IN {kinds}
         """, VOTE_EXCLUDE_WINNERS
     )
     excluded = [r['track_id'] for r in excl_rows]
@@ -2685,19 +2690,19 @@ async def _smart_pick(conn, vote_type: str, limit: int):
     recent = await conn.fetch(
         "SELECT t.id, t.title, t.artist, t.plays FROM tracks t "
         "JOIN track_plays p ON p.track_id = t.id AND p.played_at >= $1 "
-        "WHERE t.id <> ALL($2::int[]) GROUP BY t.id "
+        f"WHERE t.id <> ALL($2::int[]) AND {pool_cond} GROUP BY t.id "
         "ORDER BY COUNT(p.id) DESC, t.plays DESC NULLS LAST, t.id LIMIT 80", since, excluded
     )
     take(recent, main_slots, 'hot')
     alltime = await conn.fetch(
-        "SELECT id, title, artist, plays FROM tracks WHERE id <> ALL($1::int[]) "
+        f"SELECT id, title, artist, plays FROM tracks t WHERE id <> ALL($1::int[]) AND {pool_cond} "
         "ORDER BY plays DESC NULLS LAST, id LIMIT 120", excluded
     )
     if len(chosen) < main_slots:           # за период мало прослушиваний — добираем лидерами за всё время
         take(alltime, main_slots - len(chosen), 'top')
     taken_ids = [c['id'] for c in chosen]
     fresh = await conn.fetch(
-        "SELECT id, title, artist, plays FROM tracks WHERE created_at >= $1 AND id <> ALL($2::int[]) "
+        f"SELECT id, title, artist, plays FROM tracks t WHERE created_at >= $1 AND id <> ALL($2::int[]) AND {pool_cond} "
         "ORDER BY created_at DESC, id DESC LIMIT 40", fresh_since, excluded + taken_ids
     )
     take(fresh, fresh_slots, 'new')
@@ -3532,7 +3537,7 @@ def _range_label(start: datetime.date, end: datetime.date) -> str:
 def _vote_dates_label(vote_type, date_part, created_at, closes_at, closed=False):
     """Даты голосования по факту: от запуска до закрытия, а не по календарной неделе (пн–вс).
     Запустили в воскресенье 22 ноября на 168 ч -> «22–29 ноя 2026»."""
-    if vote_type == 'week' and created_at:
+    if vote_type in ('week', 'bass') and created_at:
         try:
             start = _to_local_date(created_at)
             if closes_at:
@@ -3592,6 +3597,8 @@ def _vote_short_label(vote_type: str, period: str) -> str:
         base = "Трек дня"
     elif vote_type == 'week':
         base = "Трек недели"
+    elif vote_type == 'bass':
+        base = "Бас недели"
     elif vote_type == 'artist':
         return f"Лучшие треки {period}"
     else:
@@ -3658,7 +3665,7 @@ def build_vote_text(vote_type: str, period: str, rows, closed=False, closes_at=N
         date_line = ""
     else:
         label = "дня" if vote_type == 'day' else "недели"
-        title = f"Трек {label}" + (f" — {html.escape(artist)}" if artist else "")
+        title = ("🔊 Бас недели" if vote_type == 'bass' else f"Трек {label}") + (f" — {html.escape(artist)}" if artist else "")
         date_line = f"<i>{html.escape(_vote_dates_label(vote_type, date_part, created_at, closes_at, closed))}</i>\n"
     total = sum(r['vote_count'] for r in rows)
     medals = ["🥇", "🥈", "🥉"]
@@ -3755,7 +3762,7 @@ async def _start_vote(m: types.Message, vote_type: str, limit: int, hours: int =
             if canonical_artist:
                 await m.answer(f"⚠️ Голосование за {html.escape(canonical_artist)} ({date_period}) уже идёт")
             else:
-                label = "сегодня" if vote_type == 'day' else "эту неделю"
+                label = "сегодня" if vote_type == 'day' else ("бас на этой неделе" if vote_type == 'bass' else "эту неделю")
                 await m.answer(f"⚠️ Голосование за {label} уже запущено")
             return
         if canonical_artist:
@@ -3764,7 +3771,9 @@ async def _start_vote(m: types.Message, vote_type: str, limit: int, hours: int =
             tracks, note = await _smart_pick(conn, vote_type, limit)
             if len(tracks) < 2:      # база маленькая или всё исключено — берём просто лидеров
                 tracks = await conn.fetch(
-                    "SELECT id, title, artist, plays FROM tracks ORDER BY plays DESC NULLS LAST, id LIMIT $1", limit
+                    "SELECT id, title, artist, plays FROM tracks WHERE "
+                    + ("COALESCE(is_bass, FALSE)" if vote_type == 'bass' else "NOT COALESCE(is_bass, FALSE)")
+                    + " ORDER BY plays DESC NULLS LAST, id LIMIT $1", limit
                 )
                 note = "Подбор: просто лидеры по прослушиваниям (для умного подбора мало данных)"
         if len(tracks) < 2:
@@ -4614,6 +4623,22 @@ async def start_week(m: types.Message):
         await m.answer(err, parse_mode="HTML")
         return
     await _start_vote(m, 'week', limit=10, hours=hours, artist=artist)
+
+@dp.message(Command("startbass"))
+async def start_bass(m: types.Message):
+    if m.from_user.id != ADMIN_ID: return
+    artist, hours, err = _parse_artist_and_hours(m.text)
+    if err:
+        await m.answer(err, parse_mode="HTML")
+        return
+    if artist:
+        await m.answer("ℹ️ Для баса исполнитель не нужен: <code>/startbass [часов]</code>", parse_mode="HTML")
+        return
+    await _start_vote(m, 'bass', limit=10, hours=hours)
+
+@dp.message(Command("closebass"))
+async def close_bass(m: types.Message):
+    await _close_vote(m, 'bass')
 
 @dp.message(Command("closeday"))
 async def close_day(m: types.Message):
