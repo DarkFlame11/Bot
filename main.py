@@ -1090,6 +1090,13 @@ SEARCH_STOPWORDS = {
     "song", "songs", "track", "music", "mp3", "download", "listen", "full", "official",
 }
 
+# Служебные слова. В обычном поиске они обязательны («You and Me» найдётся только целиком),
+# но на них нельзя строить «почти совпадения»: иначе «My Babylon» находит всё со словом «my».
+WEAK_WORDS = {
+    "my", "the", "a", "an", "of", "in", "on", "to", "and", "you", "me", "is", "it", "for", "with", "your", "at", "be",
+    "мой", "моя", "мои", "моё", "мое", "мы", "ты", "он", "она", "не", "и", "в", "на", "по", "за", "от", "до", "из", "с", "у", "к", "о", "но",
+}
+
 def _tokens(v: str):
     toks = v.split()
     if len(toks) > 1:
@@ -1156,7 +1163,7 @@ def _search_query_parts(variants, wordstart=True, partial=False, focus=None):
                 if focus is not None and 0 <= focus < len(conds):
                     where_expr = conds[focus]          # только самое редкое слово запроса
                 else:
-                    where_expr = f"({hits}) >= {len(conds) - 1}"
+                    where_expr = f"({hits}) >= {max(len(conds) - 1, 2)}"   # на одном слове «почти» не строим
                 score_terms.append(f"(({hits}) * 15)")
             else:
                 where_expr = "FALSE"
@@ -1200,7 +1207,11 @@ async def _rarest_token(conn, var):
             ors.append(f"{HAY_SQL} ILIKE ${len(params)}")
         cols.append("COUNT(*) FILTER (WHERE " + " OR ".join(ors) + ")")
     row = await conn.fetchrow("SELECT " + ", ".join(cols) + " FROM tracks", *params)
-    nonzero = [(c, k) for k, c in enumerate(list(row)) if c > 0]
+    counts = list(row)
+    strong = [k for k in range(len(keep)) if split[0][keep[k]] not in WEAK_WORDS]
+    if any(counts[k] == 0 for k in strong):
+        return None     # значимого слова в базе нет: на одном слове «почти совпадения» не строим (нужно ≥2 слов)
+    nonzero = [(counts[k], k) for k in strong if counts[k] > 0]
     return min(nonzero)[1] if nonzero else None
 
 FUZZY_MIN = float(os.environ.get("SEARCH_FUZZY_MIN", "0.5"))         # порог похожести (0..1): выше = строже
@@ -1246,9 +1257,11 @@ async def run_search(query, offset=0, limit=None):
                         return [], int(probe[0]['total'])
             # Совпадений нет: ищем «примерно то же» (опечатки). Короткие слова дают много ложных
             # совпадений, поэтому для них порог выше, а совсем короткие не ищем.
-            if len(var[0]) >= FUZZY_MIN_LEN:
+            # Служебные слова («my», «the», «не»…) в опечатках не участвуют: иначе «My Babylon» похоже на «baby my type»
+            var_f = [(" ".join(t for t in v.split() if t not in WEAK_WORDS) or v) for v in var]
+            if len(var_f[0]) >= FUZZY_MIN_LEN:
                 fuzzy_min = FUZZY_MIN
-                sim_expr, fparams, fp = _fuzzy_query_parts(var)
+                sim_expr, fparams, fp = _fuzzy_query_parts(var_f)
                 sql = (
                     f"SELECT id, title, artist, COUNT(*) OVER() AS total "
                     f"FROM (SELECT id, title, artist, plays, ({sim_expr}) AS sim FROM tracks) sub "
@@ -3094,7 +3107,7 @@ async def rq_text_msg(m: types.Message, state: FSMContext):
     await m.answer("✅ Текст обновлён. Проверь пост выше и нажми «Опубликовать».")
 
 # --- ПОДСКАЗКИ «ВОЗМОЖНО, ВЫ ИМЕЛИ В ВИДУ…» ---
-SUGGEST_FUZZY_MIN = float(os.environ.get("SUGGEST_FUZZY_MIN", "0.45"))
+SUGGEST_FUZZY_MIN = float(os.environ.get("SUGGEST_FUZZY_MIN", "0.55"))
 
 async def _suggest_tracks(query: str, limit: int = 5):
     """Когда точных совпадений нет: треки, где встречается хотя бы одно слово запроса
