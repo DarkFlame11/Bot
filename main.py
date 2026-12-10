@@ -8,6 +8,7 @@ import html
 import random
 import datetime
 import unicodedata
+import uuid
 import asyncpg
 
 from aiohttp import web
@@ -875,6 +876,9 @@ class BuyStarsForm(StatesGroup):
 class ReqDraftForm(StatesGroup):
     waiting_text = State()
 
+class MissedLinkForm(StatesGroup):
+    waiting_query = State()
+
 class VoteDraftForm(StatesGroup):
     waiting_query = State()
     waiting_hours = State()
@@ -1504,6 +1508,28 @@ async def request_text_handler(m: types.Message, state: FSMContext):
     await state.clear()
     await m.answer(tr(m.from_user.id, "req_ok"), reply_markup=get_menu(m.from_user.id))
 
+async def _send_missed_found(track_id: int, artist: str, title: str, hits: list) -> int:
+    """Рассылает «трек появился» по списку [(query, user_id)]. Возвращает, скольким доставлено."""
+    if not hits:
+        return 0
+    uids = list({r[1] for r in hits})
+    async with db_pool.acquire() as conn:
+        lrows = await conn.fetch("SELECT user_id, lang FROM users WHERE user_id = ANY($1::bigint[])", uids)
+    langs = {x['user_id']: x['lang'] for x in lrows}
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=("🎧 " + format_track(artist, title))[:60], callback_data=f"track_{track_id}")]])
+    sent = 0
+    for query, uid in hits:
+        lang = USER_LANG.get(uid) or (langs.get(uid) if langs.get(uid) in LANGS else "ru")
+        try:
+            await bot.send_message(uid, tr(lang, "missed_found", q=html.escape(query[:50])),
+                                   parse_mode="HTML", reply_markup=kb)
+            sent += 1
+        except Exception as e:
+            logging.info(f"Не удалось уведомить {uid} о новом треке: {e}")
+        await asyncio.sleep(0.05)
+    return sent
+
 async def notify_missed_found(track_id: int, artist: str, title: str):
     """Новый трек появился в базе: сообщаем тем, кто недавно искал его и не нашёл (один раз)."""
     try:
@@ -1525,33 +1551,15 @@ async def notify_missed_found(track_id: int, artist: str, title: str):
             for v in get_search_var(r['query']):
                 toks = _tokens(v)
                 if toks and any(all((" " + t) in h for t in toks) for h in hays):
-                    hits.append(r)
+                    hits.append((r['query'], r['user_id']))
                     break
         if not hits:
             return
         hits = hits[:100]
-        uids = list({r['user_id'] for r in hits})
-        async with db_pool.acquire() as conn:
-            lrows = await conn.fetch("SELECT user_id, lang FROM users WHERE user_id = ANY($1::bigint[])", uids)
-        langs = {x['user_id']: x['lang'] for x in lrows}
-        sent = 0
-        for r in hits:
-            uid = r['user_id']
-            lang = USER_LANG.get(uid) or (langs.get(uid) if langs.get(uid) in LANGS else "ru")
-            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                text=("🎧 " + format_track(artist, title))[:60], callback_data=f"track_{track_id}")]])
-            try:
-                await bot.send_message(uid, tr(lang, "missed_found", q=html.escape(r['query'][:50])),
-                                       parse_mode="HTML", reply_markup=kb)
-                sent += 1
-            except Exception as e:
-                logging.info(f"Не удалось уведомить {uid} о новом треке: {e}")
-            await asyncio.sleep(0.05)
+        sent = await _send_missed_found(track_id, artist, title, hits)
         async with db_pool.acquire() as conn:
             await conn.executemany(
-                "UPDATE missed_searches SET notified = TRUE WHERE query = $1 AND user_id = $2",
-                [(r['query'], r['user_id']) for r in hits]
-            )
+                "UPDATE missed_searches SET notified = TRUE WHERE query = $1 AND user_id = $2", hits)
         if sent and ADMIN_ID:
             await bot.send_message(ADMIN_ID, f"📬 Сообщил о новом треке {sent} чел., которые его искали.")
     except Exception as e:
@@ -2489,6 +2497,43 @@ async def topusers_cmd(m: types.Message):
     except Exception as e:
         logging.error(f"Ошибка в topusers_cmd: {e}")
 
+ML_VIEWS: dict = {}     # ключ списка /missed -> [запросы] (чтобы не класть текст запроса в callback_data)
+
+async def _missed_render():
+    """Текст и клавиатура списка /missed. Возвращает (text, kb, key)."""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT query, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users, "
+            "BOOL_OR(COALESCE(suggested, FALSE)) AS sugg "
+            "FROM missed_searches "
+            "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE) "
+            "GROUP BY query ORDER BY cnt DESC, MAX(created_at) DESC LIMIT 20"
+        )
+        total = await conn.fetchval(
+            "SELECT COUNT(*) FROM missed_searches "
+            "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE)"
+        )
+    if not rows:
+        return ("🔎 <b>Пустых запросов нет</b>\n\nЕсли пользователи будут искать то, чего нет в базе, "
+                "список появится здесь."), None, None
+    key = uuid.uuid4().hex[:6]
+    if len(ML_VIEWS) > 30:
+        ML_VIEWS.pop(next(iter(ML_VIEWS)))
+    ML_VIEWS[key] = [r['query'] for r in rows]
+    lines = [
+        f"{i}. <b>{html.escape(r['query'])}</b> — {r['cnt']}× · {r['users']} чел." + (" 💡" if r['sugg'] else "")
+        for i, r in enumerate(rows, 1)
+    ]
+    text = (
+        f"🔎 <b>Искали, но не нашли</b> (30 дней, всего {total})\n\n" + "\n".join(lines)
+        + "\n\n📬 Когда трек появится в канале, бот сам сообщит тем, кто его искал.\n"
+        "💡 — бот предложил похожие треки, но точного совпадения не было.\n"
+        "👇🏼 Нажми на номер запроса, чтобы привязать к нему трек (например, если это строчка из песни).\n"
+        "Очистить список: <code>/missed clear</code>"
+    )
+    btns = [InlineKeyboardButton(text=str(i), callback_data=f"ml_o_{key}_{i - 1}") for i in range(1, len(rows) + 1)]
+    return text, InlineKeyboardMarkup(inline_keyboard=[btns[k:k + 5] for k in range(0, len(btns), 5)]), key
+
 @dp.message(Command("missed"))
 async def missed_cmd(m: types.Message):
     """Что искали, но не нашли (за 30 дней). `/missed clear` — очистить список."""
@@ -2497,46 +2542,147 @@ async def missed_cmd(m: types.Message):
     args = (m.text or "").split(maxsplit=1)
     arg = args[1].strip().lower() if len(args) > 1 else ""
     try:
-        async with db_pool.acquire() as conn:
-            if arg == "clear":
+        if arg == "clear":
+            async with db_pool.acquire() as conn:
                 n = await conn.fetchval(
                     "WITH d AS (DELETE FROM missed_searches RETURNING 1) SELECT COUNT(*) FROM d"
                 )
-                await m.answer(f"🧹 Список очищен: удалено записей {n}")
-                return
-            rows = await conn.fetch(
-                "SELECT query, COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users, "
-                "BOOL_OR(COALESCE(suggested, FALSE)) AS sugg "
-                "FROM missed_searches "
-                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE) "
-                "GROUP BY query ORDER BY cnt DESC, MAX(created_at) DESC LIMIT 20"
-            )
-            total = await conn.fetchval(
-                "SELECT COUNT(*) FROM missed_searches "
-                "WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' AND NOT COALESCE(notified, FALSE)"
-            )
-        if not rows:
-            await m.answer(
-                "🔎 <b>Пустых запросов нет</b>\n\nЕсли пользователи будут искать то, чего нет в базе, "
-                "список появится здесь.",
-                parse_mode="HTML"
-            )
+            await m.answer(f"🧹 Список очищен: удалено записей {n}")
             return
-        lines = [
-            f"{i}. <b>{html.escape(r['query'])}</b> — {r['cnt']}× · {r['users']} чел." + (" 💡" if r['sugg'] else "")
-            for i, r in enumerate(rows, 1)
-        ]
-        await m.answer(
-            f"🔎 <b>Искали, но не нашли</b> (30 дней, всего {total})\n\n" + "\n".join(lines)
-            + "\n\n📬 Когда трек появится в канале, бот сам сообщит тем, кто его искал.\n"
-            "💡 — бот предложил похожие треки, но точного совпадения не было.\n"
-            "Добавь эти треки в канал — и запросы начнут находиться.\n"
-            "Очистить список: <code>/missed clear</code>",
-            parse_mode="HTML"
-        )
+        text, kb, _ = await _missed_render()
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в missed_cmd: {e}")
         await m.answer("❌ Не удалось получить список")
+
+async def _ml_query(c: types.CallbackQuery, key: str, idx: int):
+    """Запрос по ключу списка; None — список устарел."""
+    qs = ML_VIEWS.get(key)
+    if not qs or idx < 0 or idx >= len(qs):
+        await c.answer("⚠️ Список устарел — открой /missed заново", show_alert=True)
+        return None
+    return qs[idx]
+
+async def _ml_edit(c: types.CallbackQuery, text: str, kb):
+    try:
+        await c.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+@dp.callback_query(F.data.startswith("ml_"))
+async def missed_link_callbacks(c: types.CallbackQuery, state: FSMContext):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer()
+        return
+    try:
+        parts = c.data.split("_")
+        action, key = parts[1], parts[2]
+        if action == "b":                       # назад к списку
+            text, kb, _ = await _missed_render()
+            await _ml_edit(c, text, kb)
+            await c.answer()
+            return
+        idx = int(parts[3])
+        query = await _ml_query(c, key, idx)
+        if query is None:
+            return
+        qh = html.escape(query)
+
+        if action == "o":                       # карточка запроса
+            await state.clear()
+            async with db_pool.acquire() as conn:
+                r = await conn.fetchrow(
+                    "SELECT COUNT(*) AS cnt, COUNT(DISTINCT user_id) AS users FROM missed_searches "
+                    "WHERE query=$1 AND NOT COALESCE(notified, FALSE) "
+                    "AND created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days'", query)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 Привязать трек", callback_data=f"ml_l_{key}_{idx}")],
+                [InlineKeyboardButton(text="↩️ К списку", callback_data=f"ml_b_{key}")],
+            ])
+            await _ml_edit(c, f"🔎 <b>«{qh}»</b>\n\nИскали: {r['cnt']}× · {r['users']} чел.\n\n"
+                              "Если нужный трек уже есть в базе, привяжи его: бот сообщит всем, кто это искал.", kb)
+            await c.answer()
+
+        elif action == "l":                     # ждём название трека
+            await state.set_state(MissedLinkForm.waiting_query)
+            await state.update_data(ml_key=key, ml_idx=idx)
+            await c.message.answer(
+                f"🔗 Запрос: <b>«{qh}»</b>\n\nНапиши название или исполнителя трека, который нужно привязать.\n"
+                "Отмена: /cancel", parse_mode="HTML")
+            await c.answer()
+
+        elif action == "p":                     # выбран трек: просим подтверждение
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                t = await conn.fetchrow("SELECT id, title, artist FROM tracks WHERE id=$1", tid)
+                n = await conn.fetchval(
+                    "SELECT COUNT(DISTINCT user_id) FROM missed_searches WHERE query=$1 AND user_id IS NOT NULL "
+                    "AND NOT COALESCE(notified, FALSE) AND created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days'", query)
+            if not t:
+                await c.answer("❌ Трек уже удалён", show_alert=True)
+                return
+            if not n:
+                await c.answer("Некому сообщать: этот запрос уже закрыт", show_alert=True)
+                return
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"✅ Сообщить {n} чел.", callback_data=f"ml_y_{key}_{idx}_{tid}")],
+                [InlineKeyboardButton(text="↩️ Отмена", callback_data=f"ml_o_{key}_{idx}")],
+            ])
+            await _ml_edit(c, f"Запрос: <b>«{qh}»</b>\nТрек: <b>{html.escape(format_track(t['artist'], t['title']))}</b>\n\n"
+                              f"Сообщить <b>{n}</b> чел., что трек появился?", kb)
+            await c.answer()
+
+        elif action == "y":                     # подтверждено: рассылаем
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                t = await conn.fetchrow("SELECT id, title, artist FROM tracks WHERE id=$1", tid)
+                if not t:
+                    await c.answer("❌ Трек уже удалён", show_alert=True)
+                    return
+                # «забираем» получателей одним запросом: повторное нажатие уже ничего не найдёт
+                claimed = await conn.fetch(
+                    "UPDATE missed_searches SET notified = TRUE WHERE query=$1 AND user_id IS NOT NULL "
+                    "AND NOT COALESCE(notified, FALSE) AND created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days' "
+                    "RETURNING user_id", query)
+            if not claimed:
+                await c.answer("Уже отправлено", show_alert=True)
+                return
+            await c.answer("📬 Отправляю…")
+            uids = list(dict.fromkeys(r['user_id'] for r in claimed))
+            sent = await _send_missed_found(t['id'], t['artist'], t['title'], [(query, u) for u in uids])
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ К списку", callback_data=f"ml_b_{key}")]])
+            await _ml_edit(c, f"✅ Готово: «{qh}» → <b>{html.escape(format_track(t['artist'], t['title']))}</b>\n"
+                              f"Доставлено: <b>{sent}</b> из {len(uids)}", kb)
+        else:
+            await c.answer()
+    except Exception as e:
+        logging.error(f"Ошибка в missed_link_callbacks: {e}")
+        await c.answer("❌ Ошибка", show_alert=True)
+
+@dp.message(MissedLinkForm.waiting_query, F.text & ~F.text.startswith("/"))
+async def missed_link_query_msg(m: types.Message, state: FSMContext):
+    if m.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    key, idx = data.get("ml_key"), data.get("ml_idx")
+    qs = ML_VIEWS.get(key) or []
+    if idx is None or idx >= len(qs):
+        await state.clear()
+        await m.answer("⚠️ Список устарел — открой /missed заново")
+        return
+    res, total = await run_search(m.text.strip(), offset=0, limit=8)
+    if not res:
+        await m.answer("😕 Ничего не нашлось. Попробуй другое название или /cancel")
+        return
+    await state.clear()
+    lines = [track_line(i, r['artist'], r['title']) for i, r in enumerate(res)]
+    btns = [InlineKeyboardButton(text=DIGITS[i], callback_data=f"ml_p_{key}_{idx}_{r['id']}") for i, r in enumerate(res)]
+    rows_kb = [btns[k:k + 5] for k in range(0, len(btns), 5)]
+    rows_kb.append([InlineKeyboardButton(text="🔍 Искать снова", callback_data=f"ml_l_{key}_{idx}"),
+                    InlineKeyboardButton(text="↩️ Назад", callback_data=f"ml_o_{key}_{idx}")])
+    await m.answer(f"🔗 Запрос: <b>«{html.escape(qs[idx])}»</b>\n\nВыбери трек:\n\n" + "\n\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_kb), parse_mode="HTML")
 
 @dp.message(Command("broadcast"))
 async def broadcast_cmd(m: types.Message, state: FSMContext):
@@ -3157,7 +3303,8 @@ _MENU_TEXTS.add("⭐️ Купить Stars")
 async def search(m: types.Message, state: FSMContext):
     cur = await state.get_state()
     if cur in (PlaylistForm.waiting_name, BroadcastForm.waiting_text, DonateForm.waiting_amount, RequestForm.waiting_text, BuyStarsForm.waiting_amount,
-               VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours, ReqDraftForm.waiting_text):
+               VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours, ReqDraftForm.waiting_text,
+               MissedLinkForm.waiting_query):
         return
     q = m.text.strip()
     if not q: return
