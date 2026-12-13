@@ -228,6 +228,7 @@ STR = {
     "sugg_head": "😕 По запросу <b>«{q}»</b> точного совпадения нет.\n\n💡 Возможно, вы имели в виду:",
     "missed_found": "🎉 Ты искал <b>«{q}»</b> — этот трек появился!",
     "search_head": "🔍 <b>«{q}»</b> · найдено {total} · стр. {page}/{pages}",
+    "search_pick": "🎧 Выберите песню:",
     "tap_listen": "👇🏼 Нажми на номер, чтобы послушать",
     "nav_back": "◀️ Назад", "nav_next": "Вперёд ▶️",
     "page_of": "Страница {p} из {n}", "page_short": "Стр. {p} из {n}",
@@ -365,6 +366,7 @@ STR = {
     "sugg_head": "😕 No exact match for <b>“{q}”</b>.\n\n💡 Did you mean:",
     "missed_found": "🎉 You were looking for <b>“{q}”</b> — this track has just been added!",
     "search_head": "🔍 <b>“{q}”</b> · found {total} · page {page}/{pages}",
+    "search_pick": "🎧 Pick a song:",
     "tap_listen": "👇🏼 Tap a number to listen",
     "nav_back": "◀️ Back", "nav_next": "Next ▶️",
     "page_of": "Page {p} of {n}", "page_short": "Page {p} of {n}",
@@ -3017,6 +3019,44 @@ async def log_missed_search(query: str, user_id, suggested: bool = False):
     except Exception as e:
         logging.warning(f"Не удалось записать пустой запрос: {e}")
 
+SEARCH_SHORT_LABEL = 20     # название не длиннее — можно ставить по два в ряд
+
+def _cb_text(text: str, max_bytes: int) -> str:
+    """Обрезает строку так, чтобы она занимала не больше max_bytes в UTF-8 (без разрезанных символов)."""
+    return text.encode("utf-8")[:max(max_bytes, 0)].decode("utf-8", "ignore")
+
+def build_search_view(query: str, total: int, offset: int, res, uid=None):
+    """Результаты поиска: каждый трек — отдельная кнопка на всю ширину, снизу ✖️ и стрелки страниц."""
+    total_pages = math.ceil(total / PAGE_SIZE)
+    current_page = offset // PAGE_SIZE + 1
+    text = (tr(uid, "search_head", q=html.escape(query[:50]), total=total, page=current_page, pages=total_pages)
+            + "\n\n" + tr(uid, "search_pick"))
+    rows = []
+    btns = []
+    for r in res:
+        label = format_track(r['artist'], r['title'])
+        if len(label) > 52:
+            label = label[:51].rstrip() + "…"
+        btns.append((len(label), InlineKeyboardButton(text=label, callback_data=f"track_{r['id']}")))
+    # Умная раскладка: два коротких названия подряд — в один ряд, длинное — на всю ширину.
+    # Порядок треков не меняется (читается слева направо, сверху вниз).
+    i = 0
+    while i < len(btns):
+        if i + 1 < len(btns) and btns[i][0] <= SEARCH_SHORT_LABEL and btns[i + 1][0] <= SEARCH_SHORT_LABEL:
+            rows.append([btns[i][1], btns[i + 1][1]])
+            i += 2
+        else:
+            rows.append([btns[i][1]])
+            i += 1
+    q = _cb_text(query, 64 - len(f"pg_{offset + PAGE_SIZE}:".encode()))   # callback_data ≤ 64 байт (кириллица — 2 байта/буква)
+    nav = [InlineKeyboardButton(text="✖️", callback_data="srch_close")]
+    if offset > 0:
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"pg_{offset - PAGE_SIZE}:{q}"))
+    if offset + PAGE_SIZE < total:
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"pg_{offset + PAGE_SIZE}:{q}"))
+    rows.append(nav)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
 def build_search_text(query: str, total: int, offset: int, res, uid=None) -> str:
     total_pages = math.ceil(total / PAGE_SIZE)
     current_page = offset // PAGE_SIZE + 1
@@ -3562,12 +3602,7 @@ async def search(m: types.Message, state: FSMContext):
         else:
             await m.answer(tr(m.from_user.id, "nothing_found", q=html.escape(q[:50])), parse_mode="HTML")
         return
-    ids = [r['id'] for r in res]
-    h = build_search_text(q, total, 0, res, m.from_user.id)
-    kb_rows = num_buttons(ids)
-    nav_kb = build_search_keyboard(q, 0, total, m.from_user.id)
-    kb_rows += nav_kb.inline_keyboard
-    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    h, kb = build_search_view(q, total, 0, res, m.from_user.id)
     await m.answer(h, reply_markup=kb, parse_mode="HTML")
 
 # --- INLINE-РЕЖИМ: @бот название в любом чате ---
@@ -3698,6 +3733,14 @@ async def lang_set_cb(c: types.CallbackQuery):
 async def noop(c: types.CallbackQuery):
     await c.answer()
 
+@dp.callback_query(F.data == "srch_close")
+async def search_close(c: types.CallbackQuery):
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await c.answer()
+
 @dp.callback_query(F.data.startswith("pg_"))
 async def page_nav(c: types.CallbackQuery):
     try:
@@ -3712,12 +3755,7 @@ async def page_nav(c: types.CallbackQuery):
         if not res:
             await c.answer(tr(c.from_user.id, "nopage"), show_alert=True)
             return
-        ids = [r['id'] for r in res]
-        h = build_search_text(q, total, offset, res, c.from_user.id)
-        kb_rows = num_buttons(ids)
-        nav_kb = build_search_keyboard(q, offset, total, c.from_user.id)
-        kb_rows += nav_kb.inline_keyboard
-        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        h, kb = build_search_view(q, total, offset, res, c.from_user.id)
         await c.message.edit_text(h, reply_markup=kb, parse_mode="HTML")
         await c.answer()
     except Exception as e:
