@@ -236,14 +236,17 @@ STR = {
     # избранное
     "fav_empty": "❤️ <b>Избранное пусто</b>\n\nНайди трек через 🔍 Поиск или 🎲 Случайный и нажми «❤️ В избранное» — он появится здесь.",
     "fav_head": "❤️ <b>Избранное</b> · {total} тр. · стр. {page}/{pages}",
-    "fav_foot": "🎧 Выберите песню · 💔 — убрать из избранного",
+    "fav_foot": "🎧 Выберите песню",
+    "fav_foot_m": "✏️ Нажмите на трек, чтобы убрать его из избранного",
+    "manage_on": "✏️ Убрать треки", "manage_off": "✅ Готово",
     "fav_random": "🎲 Случайный из избранного",
     "fav_empty_alert": "❌ Избранное пусто",
     "fav_added": "❤️ Добавлено в избранное", "fav_removed": "💔 Убрано из избранного",
     # плейлисты
     "pl_empty": "📋 <b>«{name}»</b> пока пуст\n\nОткрой любой трек и нажми «➕ В плейлист», чтобы добавить его сюда.",
     "pl_head": "📋 <b>«{name}»</b> · {total} тр. · стр. {page}/{pages}",
-    "pl_foot": "🎧 Выберите песню · 🗑 — убрать из плейлиста",
+    "pl_foot": "🎧 Выберите песню",
+    "pl_foot_m": "✏️ Нажмите на трек, чтобы убрать его из плейлиста",
     "pl_random": "🎲 Случайный из плейлиста",
     "pls_new": "➕ Создать плейлист ({c}/{m})", "pls_limit": "⛔ Лимит: {m} плейлистов",
     "pls_head": "📋 <b>Твои плейлисты</b> · {c}/{m}\n\nНажми на плейлист, чтобы открыть, или 🗑, чтобы удалить.",
@@ -373,13 +376,16 @@ STR = {
     "nf_alert": "❌ Nothing found", "nopage": "❌ Page not found",
     "fav_empty": "❤️ <b>Favorites is empty</b>\n\nFind a track via 🔍 Search or 🎲 Random and tap “❤️ Add to favorites” — it will appear here.",
     "fav_head": "❤️ <b>Favorites</b> · {total} tracks · page {page}/{pages}",
-    "fav_foot": "🎧 Pick a song · 💔 — remove from favorites",
+    "fav_foot": "🎧 Pick a song",
+    "fav_foot_m": "✏️ Tap a track to remove it from favorites",
+    "manage_on": "✏️ Remove tracks", "manage_off": "✅ Done",
     "fav_random": "🎲 Random from favorites",
     "fav_empty_alert": "❌ Favorites is empty",
     "fav_added": "❤️ Added to favorites", "fav_removed": "💔 Removed from favorites",
     "pl_empty": "📋 <b>“{name}”</b> is empty\n\nOpen any track and tap “➕ Add to playlist” to add it here.",
     "pl_head": "📋 <b>“{name}”</b> · {total} tracks · page {page}/{pages}",
-    "pl_foot": "🎧 Pick a song · 🗑 — remove from playlist",
+    "pl_foot": "🎧 Pick a song",
+    "pl_foot_m": "✏️ Tap a track to remove it from the playlist",
     "pl_random": "🎲 Random from playlist",
     "pls_new": "➕ Create playlist ({c}/{m})", "pls_limit": "⛔ Limit: {m} playlists",
     "pls_head": "📋 <b>Your playlists</b> · {c}/{m}\n\nTap a playlist to open it, or 🗑 to delete it.",
@@ -1305,7 +1311,7 @@ async def run_search(query, offset=0, limit=None):
 
 # --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПАГИНАЦИИ ---
 
-async def show_fav_page(user_id: int, page: int, target, edit: bool = False):
+async def show_fav_page(user_id: int, page: int, target, edit: bool = False, manage: bool = False):
     pool = await get_db()
     async with pool.acquire() as conn:
         total = await conn.fetchval(
@@ -1321,6 +1327,8 @@ async def show_fav_page(user_id: int, page: int, target, edit: bool = False):
             else:
                 await target.answer(text, parse_mode="HTML")
             return
+        if page * FAV_PAGE_SIZE >= total:
+            page = max(0, (total - 1) // FAV_PAGE_SIZE)
         offset = page * FAV_PAGE_SIZE
         res = await conn.fetch(
             "SELECT tracks.id, tracks.title, tracks.artist FROM tracks "
@@ -1333,17 +1341,24 @@ async def show_fav_page(user_id: int, page: int, target, edit: bool = False):
     ids = [r['id'] for r in res]
     h = (
         tr(user_id, "fav_head", total=total, page=page + 1, pages=total_pages) + "\n\n"
-        + tr(user_id, "fav_foot")
+        + tr(user_id, "fav_foot_m" if manage else "fav_foot")
     )
-    play_rows = track_buttons(res, side=lambda r: InlineKeyboardButton(text="💔", callback_data=f"unfav_f_{r['id']}_{page}"))
+    if manage:
+        play_rows = track_buttons(res, prefix="💔 ", cb=lambda r: f"ufm_{r['id']}_{page}")
+    else:
+        play_rows = track_buttons(res)
     unfav_rows = []
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"favp_{page - 1}"))
+        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"{'favq' if manage else 'favp'}_{page - 1}"))
     if page < total_pages - 1:
-        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_next"), callback_data=f"favp_{page + 1}"))
+        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_next"), callback_data=f"{'favq' if manage else 'favp'}_{page + 1}"))
     rows = play_rows + unfav_rows
-    rows.append([InlineKeyboardButton(text=tr(user_id, "fav_random"), callback_data="rnd_fav")])
+    if manage:
+        rows.append([InlineKeyboardButton(text=tr(user_id, "manage_off"), callback_data=f"favd_{page}")])
+    else:
+        rows.append([InlineKeyboardButton(text=tr(user_id, "fav_random"), callback_data="rnd_fav")])
+        rows.append([InlineKeyboardButton(text=tr(user_id, "manage_on"), callback_data=f"favo_{page}")])
     if nav:
         rows.append(nav)
     if total_pages > 1:
@@ -1357,7 +1372,7 @@ async def show_fav_page(user_id: int, page: int, target, edit: bool = False):
     else:
         await target.answer(h, reply_markup=kb, parse_mode="HTML")
 
-async def show_playlist_page(pid: int, user_id: int, page: int, target, edit: bool = False):
+async def show_playlist_page(pid: int, user_id: int, page: int, target, edit: bool = False, manage: bool = False):
     pool = await get_db()
     async with pool.acquire() as conn:
         pl = await conn.fetchrow(
@@ -1379,6 +1394,8 @@ async def show_playlist_page(pid: int, user_id: int, page: int, target, edit: bo
             else:
                 await target.message.answer(text, parse_mode="HTML")
             return
+        if page * PL_TRACK_PAGE_SIZE >= total:
+            page = max(0, (total - 1) // PL_TRACK_PAGE_SIZE)
         offset = page * PL_TRACK_PAGE_SIZE
         res = await conn.fetch(
             "SELECT tracks.id, tracks.title, tracks.artist FROM tracks "
@@ -1391,17 +1408,24 @@ async def show_playlist_page(pid: int, user_id: int, page: int, target, edit: bo
     ids = [r['id'] for r in res]
     h = (
         tr(user_id, "pl_head", name=html.escape(pl['name']), total=total, page=page + 1, pages=total_pages) + "\n\n"
-        + tr(user_id, "pl_foot")
+        + tr(user_id, "pl_foot_m" if manage else "pl_foot")
     )
-    play_rows = track_buttons(res, side=lambda r: InlineKeyboardButton(text="🗑", callback_data=f"rmpl_{pid}_{r['id']}_{page}"))
+    if manage:
+        play_rows = track_buttons(res, prefix="🗑 ", cb=lambda r: f"plmr_{pid}_{r['id']}_{page}")
+    else:
+        play_rows = track_buttons(res)
     rm_rows = []
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"oplp_{pid}_{page - 1}"))
+        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"{'plmp' if manage else 'oplp'}_{pid}_{page - 1}"))
     if page < total_pages - 1:
-        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_next"), callback_data=f"oplp_{pid}_{page + 1}"))
+        nav.append(InlineKeyboardButton(text=tr(user_id, "nav_next"), callback_data=f"{'plmp' if manage else 'oplp'}_{pid}_{page + 1}"))
     rows = play_rows + rm_rows
-    rows.append([InlineKeyboardButton(text=tr(user_id, "pl_random"), callback_data=f"rnd_pl_{pid}")])
+    if manage:
+        rows.append([InlineKeyboardButton(text=tr(user_id, "manage_off"), callback_data=f"plmd_{pid}_{page}")])
+    else:
+        rows.append([InlineKeyboardButton(text=tr(user_id, "pl_random"), callback_data=f"rnd_pl_{pid}")])
+        rows.append([InlineKeyboardButton(text=tr(user_id, "manage_on"), callback_data=f"plmo_{pid}_{page}")])
     if nav:
         rows.append(nav)
     if total_pages > 1:
@@ -2110,13 +2134,20 @@ async def _bass_view(uid: int, mode: str):
     if not res:
         return tr(uid, "bass_none"), None
     head = tr(uid, "bass_head", mode=tr(uid, "bass_new" if mode == "new" else "bass_top"))
-    kb_rows = track_buttons(res)
+    medals = ["🥇", "🥈", "🥉"]
+    blocks = []
+    for i, t in enumerate(res):
+        b = track_line(i, t['artist'], t['title'], extra=f"{t['plays'] or 0} 🎧")
+        if mode != "new" and i < 3:
+            b = b.replace(DIGITS[i], medals[i], 1)
+        blocks.append(b)
+    kb_rows = num_buttons([t['id'] for t in res])
     kb_rows.append([
         InlineKeyboardButton(text=tr(uid, "bass_top"), callback_data="bass_top"),
         InlineKeyboardButton(text=tr(uid, "bass_new"), callback_data="bass_new"),
     ])
     kb_rows.append([InlineKeyboardButton(text=tr(uid, "bass_rnd"), callback_data="bass_rnd")])
-    return head + "\n\n" + tr(uid, "search_pick"), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    return head + "\n\n" + "\n\n".join(blocks) + "\n\n" + tr(uid, "tap_listen"), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 @dp.message(F.text.in_(btn_all("b_bass")))
 async def bass_cmd(m: types.Message):
@@ -2424,6 +2455,49 @@ async def fav(c: types.CallbackQuery):
         except: pass
     except Exception as e:
         logging.error(f"Ошибка в fav: {e}")
+
+@dp.callback_query(F.data.regexp(r"^(favo|favd|favq|ufm)_\d+"))
+async def fav_manage_cb(c: types.CallbackQuery):
+    try:
+        p = c.data.split("_")
+        uid = c.from_user.id
+        if p[0] == "ufm":
+            tid, page = int(p[1]), int(p[2])
+            pool = await get_db()
+            async with pool.acquire() as conn:
+                await conn.execute("DELETE FROM favorites WHERE user_id=$1 AND track_id=$2", uid, tid)
+            await c.answer(tr(uid, "fav_removed"))
+            await show_fav_page(uid, page, c, edit=True, manage=True)
+            return
+        page = int(p[1])
+        await c.answer()
+        await show_fav_page(uid, page, c, edit=True, manage=p[0] in ("favo", "favq"))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logging.error(f"Ошибка в fav_manage_cb: {e}")
+
+@dp.callback_query(F.data.regexp(r"^(plmo|plmd|plmp|plmr)_\d+"))
+async def pl_manage_cb(c: types.CallbackQuery):
+    try:
+        p = c.data.split("_")
+        uid = c.from_user.id
+        pid = int(p[1])
+        if p[0] == "plmr":
+            tid, page = int(p[2]), int(p[3])
+            pool = await get_db()
+            async with pool.acquire() as conn:
+                own = await conn.fetchval("SELECT 1 FROM playlists WHERE id=$1 AND user_id=$2", pid, uid)
+                if own:
+                    await conn.execute("DELETE FROM playlist_tracks WHERE playlist_id=$1 AND track_id=$2", pid, tid)
+            await c.answer(tr(uid, "pl_removed"))
+            await show_playlist_page(pid, uid, page, c, edit=True, manage=True)
+            return
+        page = int(p[2])
+        await c.answer()
+        await show_playlist_page(pid, uid, page, c, edit=True, manage=p[0] in ("plmo", "plmp"))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logging.error(f"Ошибка в pl_manage_cb: {e}")
 
 @dp.callback_query(F.data.startswith("unfav_"))
 async def unfav(c: types.CallbackQuery):
@@ -3003,10 +3077,12 @@ def _track_label(r, limit: int = 52) -> str:
     label = format_track(r['artist'], r['title'])
     return label if len(label) <= limit else label[:limit - 1].rstrip() + "…"
 
-def track_buttons(res, side=None) -> list:
+def track_buttons(res, side=None, prefix="", cb=None) -> list:
     """Кнопки-треки. Без side: два коротких названия подряд — в один ряд, длинное — на всю ширину.
     С side (функция запись -> кнопка): в каждом ряду трек и маленькая кнопка справа (💔, 🗑)."""
     rows = []
+    if prefix:   # режим удаления: все кнопки на всю ширину, с иконкой спереди
+        return [[InlineKeyboardButton(text=prefix + _track_label(r, 48), callback_data=cb(r))] for r in res]
     if side is not None:
         for r in res:
             rows.append([InlineKeyboardButton(text=_track_label(r, 44), callback_data=f"track_{r['id']}"), side(r)])
