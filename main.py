@@ -146,10 +146,12 @@ STR = {
     "b_search": "🔍 Поиск", "b_random": "🎲 Случайный", "b_top": "🔥 Топ", "b_new": "🆕 Новое",
     "b_fav": "❤️ Избранное", "b_pl": "📋 Список Плейлистов", "b_donate": "💝 Донат", "b_lang": "🌐 Язык",
     "b_hist": "🕘 Недавнее", "b_foryou": "✨ Для тебя", "b_bass": "🔊 Бас", "b_profile": "👤 Профиль",
-    "prof_since": "с нами с {d}", "prof_plays": "🎧 Прослушано: <b>{n}</b> · разных треков: <b>{u}</b>",
-    "prof_favs": "❤️ Избранное: <b>{f}</b> · 📋 Плейлисты: <b>{p}</b>",
-    "prof_top": "🎤 Любимый исполнитель: <b>{a}</b> ({c})",
+    "prof_since": "с нами с {d}", "prof_plays": "🎧 Прослушано: <b>{n}</b>\n🎵 Разных треков: <b>{u}</b>",
+    "prof_favs": "❤️ Избранное: <b>{f}</b>\n📋 Плейлисты: <b>{p}</b>",
+    "prof_top": "🎤 Любимый исполнитель: <b>{a}</b> · {c}",
     "prof_empty": "Пока нет прослушиваний — включи любой трек 🎧",
+    "streak_line": "🔥 <b>{n}</b> {d} подряд", "streak_zero": "🔥 Серия не начата — включи трек сегодня",
+    "streak_best": "🏆 Рекорд: <b>{b}</b>", "streak_warn": "⏳ Включи трек сегодня, чтобы не потерять серию",
     "hist_head": "🕘 <b>Недавно слушал</b>", "hist_none": "🕘 Пока пусто — включи любой трек, и он появится здесь.",
     "foryou_head": "✨ <b>Для тебя</b>\n<i>Подборка по твоим прослушиваниям и избранному</i>",
     "foryou_cold": "💡 Послушай несколько треков и добавь любимые в ❤️ — подборка станет точнее. Пока показываю популярное.",
@@ -281,10 +283,12 @@ STR = {
     "b_search": "🔍 Search", "b_random": "🎲 Random", "b_top": "🔥 Top", "b_new": "🆕 New",
     "b_fav": "❤️ Favorites", "b_pl": "📋 Playlists", "b_donate": "💝 Donate", "b_lang": "🌐 Language",
     "b_hist": "🕘 Recent", "b_foryou": "✨ For you", "b_bass": "🔊 Bass", "b_profile": "👤 Profile",
-    "prof_since": "with us since {d}", "prof_plays": "🎧 Played: <b>{n}</b> · different tracks: <b>{u}</b>",
-    "prof_favs": "❤️ Favorites: <b>{f}</b> · 📋 Playlists: <b>{p}</b>",
-    "prof_top": "🎤 Favorite artist: <b>{a}</b> ({c})",
+    "prof_since": "with us since {d}", "prof_plays": "🎧 Played: <b>{n}</b>\n🎵 Different tracks: <b>{u}</b>",
+    "prof_favs": "❤️ Favorites: <b>{f}</b>\n📋 Playlists: <b>{p}</b>",
+    "prof_top": "🎤 Favorite artist: <b>{a}</b> · {c}",
     "prof_empty": "No plays yet — start any track 🎧",
+    "streak_line": "🔥 <b>{n}</b> {d} in a row", "streak_zero": "🔥 No streak yet — play a track today",
+    "streak_best": "🏆 Best: <b>{b}</b>", "streak_warn": "⏳ Play a track today to keep your streak",
     "hist_head": "🕘 <b>Recently played</b>", "hist_none": "🕘 Nothing yet — play any track and it will show up here.",
     "foryou_head": "✨ <b>For you</b>\n<i>Picked from your listening and favorites</i>",
     "foryou_cold": "💡 Listen to a few tracks and add favorites with ❤️ — picks get more accurate. Showing popular tracks for now.",
@@ -1794,6 +1798,46 @@ async def top_period_cb(c: types.CallbackQuery):
 # --- ПРОФИЛЬ ---
 PROFILE_BTNS = {"fav": "b_fav", "pl": "b_pl", "hist": "b_hist", "lang": "b_lang", "don": "b_donate"}
 
+# --- СЕРИЯ (streak) ---
+def _streak_info(days: set, today: datetime.date):
+    """days — множество дат (по времени бота), когда человек слушал. Возвращает (серия, рекорд, последние 7 дней)."""
+    one = datetime.timedelta(days=1)
+    start = today if today in days else (today - one if (today - one) in days else None)
+    cur = 0
+    d = start
+    while d is not None and d in days:
+        cur += 1
+        d -= one
+    best = run = 0
+    prev = None
+    for d in sorted(days):
+        run = run + 1 if prev is not None and d - prev == one else 1
+        best = max(best, run)
+        prev = d
+    week = []
+    for k in range(6, -1, -1):
+        d = today - datetime.timedelta(days=k)
+        week.append("🔥" if d in days else ("⏳" if d == today else "▫️"))
+    return cur, best, week
+
+def _days_word(uid, n: int) -> str:
+    if (uid if uid in LANGS else L(uid)) == "en":
+        return "day" if n == 1 else "days"
+    return "день" if n % 10 == 1 and n % 100 != 11 else ("дня" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "дней")
+
+def _streak_block(uid, days: set) -> str:
+    today = datetime.datetime.now(_bot_tz()).date()
+    cur, best, week = _streak_info(days, today)
+    bar = " ".join(week)
+    if cur == 0:
+        return tr(uid, "streak_zero") + "\n" + bar
+    lines = [tr(uid, "streak_line", n=cur, d=_days_word(uid, cur)), bar]
+    if best > cur:
+        lines.append(tr(uid, "streak_best", b=f"{best} {_days_word(uid, best)}"))
+    if today not in days:
+        lines.append(tr(uid, "streak_warn"))
+    return "\n".join(lines)
+
 async def _profile_text(uid: int, name: str) -> str:
     async with db_pool.acquire() as conn:
         st = await conn.fetchrow(
@@ -1806,17 +1850,21 @@ async def _profile_text(uid: int, name: str) -> str:
             "SELECT t.artist, COUNT(*) AS c FROM track_plays p JOIN tracks t ON t.id = p.track_id "
             "WHERE p.user_id=$1 AND t.artist IS NOT NULL AND t.artist NOT LIKE '@%' "
             "AND lower(t.artist) NOT IN ('unknown', '') GROUP BY t.artist ORDER BY c DESC LIMIT 1", uid)
+        stamps = await conn.fetch(
+            "SELECT played_at FROM track_plays WHERE user_id=$1 ORDER BY played_at DESC LIMIT 20000", uid)
+    tz_days = {_to_local_date(r['played_at']) for r in stamps}
+    SEP = "━━━━━━━━━━━━━━"
     head = f"👤 <b>{html.escape(name or str(uid))}</b>"
     if st['joined']:
-        head += " · " + tr(uid, "prof_since", d=_to_local_date(st['joined']).strftime('%d.%m.%Y'))
-    lines = [head, ""]
+        head += "\n<i>" + tr(uid, "prof_since", d=_to_local_date(st['joined']).strftime('%d.%m.%Y')) + "</i>"
+    lines = [head, SEP, _streak_block(uid, tz_days), SEP]
     if st['plays']:
         lines.append(tr(uid, "prof_plays", n=st['plays'], u=st['uniq']))
-        if top:
-            lines.append(tr(uid, "prof_top", a=html.escape(clean_artist(top['artist'])), c=top['c']))
     else:
         lines.append(tr(uid, "prof_empty"))
     lines.append(tr(uid, "prof_favs", f=st['favs'], p=st['pls']))
+    if st['plays'] and top:
+        lines.append(tr(uid, "prof_top", a=html.escape(clean_artist(top['artist'])), c=top['c']))
     return "\n".join(lines)
 
 def _profile_kb(uid: int) -> InlineKeyboardMarkup:
