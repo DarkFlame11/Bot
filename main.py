@@ -152,6 +152,11 @@ STR = {
     "prof_empty": "Пока нет прослушиваний — включи любой трек 🎧",
     "streak_line": "🔥 <b>{n}</b> {d} подряд", "streak_zero": "🔥 Серия не начата — включи трек сегодня",
     "streak_best": "🏆 Рекорд: <b>{b}</b>", "streak_warn": "⏳ Включи трек сегодня, чтобы не потерять серию",
+    "rem_msg": "🔥 Твоя серия — <b>{n} {d}</b>, и она скоро погаснет!\n\nВключи любой трек до конца дня, чтобы сохранить её.",
+    "rem_btn_play": "🎲 Включить случайный", "rem_btn_off": "🔕 Не напоминать",
+    "rem_off_done": "🔕 Напоминания выключены. Включить обратно можно в профиле.",
+    "rem_toggle_on": "🔔 Напоминать о серии: вкл", "rem_toggle_off": "🔕 Напоминать о серии: выкл",
+    "rem_on_toast": "🔔 Напоминания включены", "rem_off_toast": "🔕 Напоминания выключены",
     "hist_head": "🕘 <b>Недавно слушал</b>", "hist_none": "🕘 Пока пусто — включи любой трек, и он появится здесь.",
     "foryou_head": "✨ <b>Для тебя</b>\n<i>Подборка по твоим прослушиваниям и избранному</i>",
     "foryou_cold": "💡 Послушай несколько треков и добавь любимые в ❤️ — подборка станет точнее. Пока показываю популярное.",
@@ -289,6 +294,11 @@ STR = {
     "prof_empty": "No plays yet — start any track 🎧",
     "streak_line": "🔥 <b>{n}</b> {d} in a row", "streak_zero": "🔥 No streak yet — play a track today",
     "streak_best": "🏆 Best: <b>{b}</b>", "streak_warn": "⏳ Play a track today to keep your streak",
+    "rem_msg": "🔥 Your streak is <b>{n} {d}</b> and it's about to go out!\n\nPlay any track before the day ends to keep it.",
+    "rem_btn_play": "🎲 Play a random one", "rem_btn_off": "🔕 Stop reminders",
+    "rem_off_done": "🔕 Reminders are off. You can turn them back on in your profile.",
+    "rem_toggle_on": "🔔 Streak reminders: on", "rem_toggle_off": "🔕 Streak reminders: off",
+    "rem_on_toast": "🔔 Reminders on", "rem_off_toast": "🔕 Reminders off",
     "hist_head": "🕘 <b>Recently played</b>", "hist_none": "🕘 Nothing yet — play any track and it will show up here.",
     "foryou_head": "✨ <b>For you</b>\n<i>Picked from your listening and favorites</i>",
     "foryou_cold": "💡 Listen to a few tracks and add favorites with ❤️ — picks get more accurate. Showing popular tracks for now.",
@@ -722,6 +732,8 @@ async def init_db():
             )
         """)
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS lang TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_remind BOOLEAN DEFAULT TRUE")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_reminded_on DATE")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS request_sessions (
                 id SERIAL PRIMARY KEY,
@@ -1867,13 +1879,19 @@ async def _profile_text(uid: int, name: str) -> str:
         lines.append(tr(uid, "prof_top", a=html.escape(clean_artist(top['artist'])), c=top['c']))
     return "\n".join(lines)
 
-def _profile_kb(uid: int) -> InlineKeyboardMarkup:
+def _profile_kb(uid: int, remind: bool = True) -> InlineKeyboardMarkup:
     b = lambda key, cb: InlineKeyboardButton(text=tr(uid, key), callback_data=cb)
     return InlineKeyboardMarkup(inline_keyboard=[
         [b("b_fav", "pf_fav"), b("b_pl", "pf_pl")],
         [b("b_hist", "pf_hist"), b("b_lang", "pf_lang")],
+        [b("rem_toggle_on" if remind else "rem_toggle_off", "pf_rem")],
         [b("b_donate", "pf_don")],
     ])
+
+async def _get_remind(uid: int) -> bool:
+    async with db_pool.acquire() as conn:
+        v = await conn.fetchval("SELECT streak_remind FROM users WHERE user_id=$1", uid)
+    return True if v is None else bool(v)
 
 @dp.message(F.text.in_(btn_all("b_profile")))
 @dp.message(Command("profile"))
@@ -1881,7 +1899,8 @@ async def profile_cmd(m: types.Message, state: FSMContext):
     await state.clear()
     try:
         uid = m.from_user.id
-        await m.answer(await _profile_text(uid, m.from_user.first_name), reply_markup=_profile_kb(uid), parse_mode="HTML")
+        await m.answer(await _profile_text(uid, m.from_user.first_name),
+                       reply_markup=_profile_kb(uid, await _get_remind(uid)), parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в profile_cmd: {e}")
 
@@ -1890,6 +1909,18 @@ async def profile_cb(c: types.CallbackQuery, state: FSMContext):
     uid = c.from_user.id
     try:
         act = c.data[3:]
+        if act == "rem":
+            async with db_pool.acquire() as conn:
+                now = await conn.fetchval(
+                    "UPDATE users SET streak_remind = NOT COALESCE(streak_remind, TRUE) WHERE user_id=$1 "
+                    "RETURNING streak_remind", uid)
+            now = True if now is None else bool(now)
+            try:
+                await c.message.edit_reply_markup(reply_markup=_profile_kb(uid, now))
+            except Exception:
+                pass
+            await c.answer(tr(uid, "rem_on_toast" if now else "rem_off_toast"))
+            return
         await c.answer()
         if act == "fav":
             await show_fav_page(uid, 0, c.message)
@@ -1903,6 +1934,91 @@ async def profile_cb(c: types.CallbackQuery, state: FSMContext):
             await _donate_show(uid, c.message, state)
     except Exception as e:
         logging.error(f"Ошибка в profile_cb: {e}")
+
+# --- НАПОМИНАНИЯ О СЕРИИ ---
+STREAK_REMIND_HOUR = int(os.environ.get("STREAK_REMIND_HOUR", "20"))   # во сколько напоминать (по времени бота)
+STREAK_REMIND_MIN = int(os.environ.get("STREAK_REMIND_MIN", "3"))      # с какой длины серии напоминать
+STREAK_REMIND_ON = os.environ.get("STREAK_REMIND", "1") != "0"         # STREAK_REMIND=0 — выключить совсем
+
+async def send_streak_reminders() -> int:
+    """Раз в день: тем, у кого серия >= STREAK_REMIND_MIN и сегодня ещё не слушали. Возвращает, сколько отправлено."""
+    tz = _bot_tz()
+    today = datetime.datetime.now(tz).date()
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT DISTINCT p.user_id, date_trunc('hour', p.played_at) AS h FROM track_plays p "
+            "JOIN users u ON u.user_id = p.user_id "
+            "WHERE p.played_at >= CURRENT_TIMESTAMP - INTERVAL '120 days' AND u.is_active = TRUE "
+            "AND COALESCE(u.streak_remind, TRUE) AND u.streak_reminded_on IS DISTINCT FROM $1", today)
+    per_user = {}
+    for r in rows:
+        per_user.setdefault(r['user_id'], set()).add(_to_local_date(r['h']))
+    targets = []
+    for uid, days in per_user.items():
+        if today in days:
+            continue
+        cur, _, _ = _streak_info(days, today)
+        if cur >= STREAK_REMIND_MIN:
+            targets.append((uid, cur))
+    if not targets:
+        return 0
+    async with db_pool.acquire() as conn:
+        lrows = await conn.fetch("SELECT user_id, lang FROM users WHERE user_id = ANY($1::bigint[])", [u for u, _ in targets])
+    langs = {x['user_id']: x['lang'] for x in lrows}
+    sent = 0
+    for uid, cur in targets:
+        lang = USER_LANG.get(uid) or (langs.get(uid) if langs.get(uid) in LANGS else "ru")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=tr(lang, "rem_btn_play"), callback_data="srem_play")],
+            [InlineKeyboardButton(text=tr(lang, "rem_btn_off"), callback_data="srem_off")],
+        ])
+        try:
+            await bot.send_message(uid, tr(lang, "rem_msg", n=cur, d=_days_word(lang, cur)), parse_mode="HTML", reply_markup=kb)
+            sent += 1
+        except Exception as e:
+            err = str(e).lower()
+            if any(w in err for w in ("blocked", "deactivated", "not found", "forbidden", "chat not found")):
+                async with db_pool.acquire() as conn:
+                    await conn.execute("UPDATE users SET is_active=FALSE WHERE user_id=$1", uid)
+            else:
+                logging.info(f"Напоминание о серии для {uid} не отправлено: {e}")
+        async with db_pool.acquire() as conn:
+            await conn.execute("UPDATE users SET streak_reminded_on=$1 WHERE user_id=$2", today, uid)
+        await asyncio.sleep(0.05)
+    return sent
+
+@dp.callback_query(F.data == "srem_play")
+async def streak_remind_play(c: types.CallbackQuery):
+    await _send_random_track(c, c.from_user.id, "NOT COALESCE(is_bass, FALSE)")
+
+@dp.callback_query(F.data == "srem_off")
+async def streak_remind_off(c: types.CallbackQuery):
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute("UPDATE users SET streak_remind=FALSE WHERE user_id=$1", c.from_user.id)
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await c.answer(tr(c.from_user.id, "rem_off_done"), show_alert=True)
+    except Exception as e:
+        logging.error(f"Ошибка в streak_remind_off: {e}")
+        await c.answer(tr(c.from_user.id, "err"), show_alert=True)
+
+async def streak_remind_loop():
+    """Каждые 10 минут проверяет, не пора ли отправить напоминания (раз в сутки в STREAK_REMIND_HOUR)."""
+    last_run = None
+    await asyncio.sleep(60)
+    while True:
+        try:
+            now = datetime.datetime.now(_bot_tz())
+            if STREAK_REMIND_HOUR <= now.hour <= 22 and last_run != now.date():
+                last_run = now.date()
+                n = await send_streak_reminders()
+                logging.info(f"🔔 Напоминаний о серии отправлено: {n}")
+        except Exception as e:
+            logging.warning(f"streak_remind_loop: {e}")
+        await asyncio.sleep(600)
 
 # --- НЕДАВНЕЕ / ДЛЯ ТЕБЯ / БАС ---
 @dp.message(F.text.in_(btn_all("b_hist")))
@@ -5861,6 +5977,8 @@ async def main():
 
     await drafts_load()
     asyncio.create_task(drafts_save_loop())
+    if STREAK_REMIND_ON:
+        asyncio.create_task(streak_remind_loop())
     asyncio.create_task(vote_auto_close_loop())
     asyncio.create_task(db_size_watch_loop())
     asyncio.create_task(backup_auto_loop())
