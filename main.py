@@ -236,14 +236,14 @@ STR = {
     # избранное
     "fav_empty": "❤️ <b>Избранное пусто</b>\n\nНайди трек через 🔍 Поиск или 🎲 Случайный и нажми «❤️ В избранное» — он появится здесь.",
     "fav_head": "❤️ <b>Избранное</b> · {total} тр. · стр. {page}/{pages}",
-    "fav_foot": "👇🏼 Нажми на номер, чтобы послушать • 💔 — убрать из избранного",
+    "fav_foot": "🎧 Выберите песню · 💔 — убрать из избранного",
     "fav_random": "🎲 Случайный из избранного",
     "fav_empty_alert": "❌ Избранное пусто",
     "fav_added": "❤️ Добавлено в избранное", "fav_removed": "💔 Убрано из избранного",
     # плейлисты
     "pl_empty": "📋 <b>«{name}»</b> пока пуст\n\nОткрой любой трек и нажми «➕ В плейлист», чтобы добавить его сюда.",
     "pl_head": "📋 <b>«{name}»</b> · {total} тр. · стр. {page}/{pages}",
-    "pl_foot": "👇🏼 Нажми на номер, чтобы послушать • 🗑 — убрать из плейлиста",
+    "pl_foot": "🎧 Выберите песню · 🗑 — убрать из плейлиста",
     "pl_random": "🎲 Случайный из плейлиста",
     "pls_new": "➕ Создать плейлист ({c}/{m})", "pls_limit": "⛔ Лимит: {m} плейлистов",
     "pls_head": "📋 <b>Твои плейлисты</b> · {c}/{m}\n\nНажми на плейлист, чтобы открыть, или 🗑, чтобы удалить.",
@@ -373,13 +373,13 @@ STR = {
     "nf_alert": "❌ Nothing found", "nopage": "❌ Page not found",
     "fav_empty": "❤️ <b>Favorites is empty</b>\n\nFind a track via 🔍 Search or 🎲 Random and tap “❤️ Add to favorites” — it will appear here.",
     "fav_head": "❤️ <b>Favorites</b> · {total} tracks · page {page}/{pages}",
-    "fav_foot": "👇🏼 Tap a number to listen • 💔 — remove from favorites",
+    "fav_foot": "🎧 Pick a song · 💔 — remove from favorites",
     "fav_random": "🎲 Random from favorites",
     "fav_empty_alert": "❌ Favorites is empty",
     "fav_added": "❤️ Added to favorites", "fav_removed": "💔 Removed from favorites",
     "pl_empty": "📋 <b>“{name}”</b> is empty\n\nOpen any track and tap “➕ Add to playlist” to add it here.",
     "pl_head": "📋 <b>“{name}”</b> · {total} tracks · page {page}/{pages}",
-    "pl_foot": "👇🏼 Tap a number to listen • 🗑 — remove from playlist",
+    "pl_foot": "🎧 Pick a song · 🗑 — remove from playlist",
     "pl_random": "🎲 Random from playlist",
     "pls_new": "➕ Create playlist ({c}/{m})", "pls_limit": "⛔ Limit: {m} playlists",
     "pls_head": "📋 <b>Your playlists</b> · {c}/{m}\n\nTap a playlist to open it, or 🗑 to delete it.",
@@ -1331,18 +1331,12 @@ async def show_fav_page(user_id: int, page: int, target, edit: bool = False):
         )
     total_pages = math.ceil(total / FAV_PAGE_SIZE)
     ids = [r['id'] for r in res]
-    lines = [track_line(i, r['artist'], r['title']) for i, r in enumerate(res)]
     h = (
         tr(user_id, "fav_head", total=total, page=page + 1, pages=total_pages) + "\n\n"
-        + "\n\n".join(lines)
-        + "\n\n" + tr(user_id, "fav_foot")
+        + tr(user_id, "fav_foot")
     )
-    play_rows = num_buttons(ids)
-    unfav_btns = [
-        InlineKeyboardButton(text=f"💔 {i + 1}", callback_data=f"unfav_f_{r['id']}_{page}")
-        for i, r in enumerate(res)
-    ]
-    unfav_rows = [unfav_btns[i:i+5] for i in range(0, len(unfav_btns), 5)]
+    play_rows = track_buttons(res, side=lambda r: InlineKeyboardButton(text="💔", callback_data=f"unfav_f_{r['id']}_{page}"))
+    unfav_rows = []
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"favp_{page - 1}"))
@@ -1395,18 +1389,12 @@ async def show_playlist_page(pid: int, user_id: int, page: int, target, edit: bo
         )
     total_pages = math.ceil(total / PL_TRACK_PAGE_SIZE)
     ids = [r['id'] for r in res]
-    lines = [track_line(i, r['artist'], r['title']) for i, r in enumerate(res)]
     h = (
         tr(user_id, "pl_head", name=html.escape(pl['name']), total=total, page=page + 1, pages=total_pages) + "\n\n"
-        + "\n\n".join(lines)
-        + "\n\n" + tr(user_id, "pl_foot")
+        + tr(user_id, "pl_foot")
     )
-    play_rows = num_buttons(ids)
-    rm_btns = [
-        InlineKeyboardButton(text=f"🗑 {i + 1}", callback_data=f"rmpl_{pid}_{r['id']}_{page}")
-        for i, r in enumerate(res)
-    ]
-    rm_rows = [rm_btns[i:i+5] for i in range(0, len(rm_btns), 5)]
+    play_rows = track_buttons(res, side=lambda r: InlineKeyboardButton(text="🗑", callback_data=f"rmpl_{pid}_{r['id']}_{page}"))
+    rm_rows = []
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text=tr(user_id, "nav_back"), callback_data=f"oplp_{pid}_{page - 1}"))
@@ -2037,10 +2025,8 @@ async def _hist_show(uid: int, m):
         if not res:
             await m.answer(tr(uid, "hist_none"))
             return
-        lines = [track_line(i, r['artist'], r['title'], extra=f"<i>{_to_local_date(r['last']).strftime('%d.%m')}</i>")
-                 for i, r in enumerate(res)]
-        await m.answer(tr(uid, "hist_head") + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"),
-                       reply_markup=InlineKeyboardMarkup(inline_keyboard=num_buttons([r['id'] for r in res])),
+        await m.answer(tr(uid, "hist_head") + "\n\n" + tr(uid, "search_pick"),
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=track_buttons(res)),
                        parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в hist_cmd: {e}")
@@ -2088,10 +2074,9 @@ async def _foryou_show(uid: int, target, edit: bool = False):
         text, kb = tr(uid, "foryou_none"), None
     else:
         pick = sorted(random.sample(list(rows), min(10, len(rows))), key=lambda r: -float(r['score']))
-        lines = [track_line(i, r['artist'], r['title']) for i, r in enumerate(pick)]
         text = (tr(uid, "foryou_head") + ("\n\n" + tr(uid, "foryou_cold") if (n or 0) < 3 else "")
-                + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"))
-        kb_rows = num_buttons([r['id'] for r in pick])
+                + "\n\n" + tr(uid, "search_pick"))
+        kb_rows = track_buttons(pick)
         kb_rows.append([InlineKeyboardButton(text=tr(uid, "foryou_more"), callback_data="fy_more")])
         kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     if edit:
@@ -2124,15 +2109,14 @@ async def _bass_view(uid: int, mode: str):
         res = await conn.fetch(f"SELECT id, title, artist, plays FROM tracks WHERE is_bass ORDER BY {order} LIMIT 10")
     if not res:
         return tr(uid, "bass_none"), None
-    lines = [track_line(i, r['artist'], r['title'], extra=f"🎧 {r['plays'] or 0}") for i, r in enumerate(res)]
     head = tr(uid, "bass_head", mode=tr(uid, "bass_new" if mode == "new" else "bass_top"))
-    kb_rows = num_buttons([r['id'] for r in res])
+    kb_rows = track_buttons(res)
     kb_rows.append([
         InlineKeyboardButton(text=tr(uid, "bass_top"), callback_data="bass_top"),
         InlineKeyboardButton(text=tr(uid, "bass_new"), callback_data="bass_new"),
     ])
     kb_rows.append([InlineKeyboardButton(text=tr(uid, "bass_rnd"), callback_data="bass_rnd")])
-    return head + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(uid, "tap_listen"), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    return head + "\n\n" + tr(uid, "search_pick"), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 @dp.message(F.text.in_(btn_all("b_bass")))
 async def bass_cmd(m: types.Message):
@@ -2170,15 +2154,9 @@ async def new_tracks(m: types.Message):
         if not res:
             await m.answer(tr(m.from_user.id, "new_none"))
             return
-        lines = [
-            track_line(i, r['artist'], r['title'], extra=f"<i>{r['created_at'].strftime('%d.%m.%Y')}</i>")
-            for i, r in enumerate(res)
-        ]
-        ids = [r['id'] for r in res]
-        kb_rows = num_buttons(ids)
-        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        kb = InlineKeyboardMarkup(inline_keyboard=track_buttons(res))
         await m.answer(
-            tr(m.from_user.id, "new_head") + "\n\n" + "\n\n".join(lines) + "\n\n" + tr(m.from_user.id, "tap_listen"),
+            tr(m.from_user.id, "new_head") + "\n\n" + tr(m.from_user.id, "search_pick"),
             reply_markup=kb,
             parse_mode="HTML"
         )
@@ -3021,6 +2999,29 @@ async def log_missed_search(query: str, user_id, suggested: bool = False):
 
 SEARCH_SHORT_LABEL = 20     # название не длиннее — можно ставить по два в ряд
 
+def _track_label(r, limit: int = 52) -> str:
+    label = format_track(r['artist'], r['title'])
+    return label if len(label) <= limit else label[:limit - 1].rstrip() + "…"
+
+def track_buttons(res, side=None) -> list:
+    """Кнопки-треки. Без side: два коротких названия подряд — в один ряд, длинное — на всю ширину.
+    С side (функция запись -> кнопка): в каждом ряду трек и маленькая кнопка справа (💔, 🗑)."""
+    rows = []
+    if side is not None:
+        for r in res:
+            rows.append([InlineKeyboardButton(text=_track_label(r, 44), callback_data=f"track_{r['id']}"), side(r)])
+        return rows
+    btns = [(len(_track_label(r)), InlineKeyboardButton(text=_track_label(r), callback_data=f"track_{r['id']}")) for r in res]
+    i = 0
+    while i < len(btns):
+        if i + 1 < len(btns) and btns[i][0] <= SEARCH_SHORT_LABEL and btns[i + 1][0] <= SEARCH_SHORT_LABEL:
+            rows.append([btns[i][1], btns[i + 1][1]])
+            i += 2
+        else:
+            rows.append([btns[i][1]])
+            i += 1
+    return rows
+
 def _cb_text(text: str, max_bytes: int) -> str:
     """Обрезает строку так, чтобы она занимала не больше max_bytes в UTF-8 (без разрезанных символов)."""
     return text.encode("utf-8")[:max(max_bytes, 0)].decode("utf-8", "ignore")
@@ -3031,23 +3032,7 @@ def build_search_view(query: str, total: int, offset: int, res, uid=None):
     current_page = offset // PAGE_SIZE + 1
     text = (tr(uid, "search_head", q=html.escape(query[:50]), total=total, page=current_page, pages=total_pages)
             + "\n\n" + tr(uid, "search_pick"))
-    rows = []
-    btns = []
-    for r in res:
-        label = format_track(r['artist'], r['title'])
-        if len(label) > 52:
-            label = label[:51].rstrip() + "…"
-        btns.append((len(label), InlineKeyboardButton(text=label, callback_data=f"track_{r['id']}")))
-    # Умная раскладка: два коротких названия подряд — в один ряд, длинное — на всю ширину.
-    # Порядок треков не меняется (читается слева направо, сверху вниз).
-    i = 0
-    while i < len(btns):
-        if i + 1 < len(btns) and btns[i][0] <= SEARCH_SHORT_LABEL and btns[i + 1][0] <= SEARCH_SHORT_LABEL:
-            rows.append([btns[i][1], btns[i + 1][1]])
-            i += 2
-        else:
-            rows.append([btns[i][1]])
-            i += 1
+    rows = track_buttons(res)
     q = _cb_text(query, 64 - len(f"pg_{offset + PAGE_SIZE}:".encode()))   # callback_data ≤ 64 байт (кириллица — 2 байта/буква)
     nav = [InlineKeyboardButton(text="✖️", callback_data="srch_close")]
     if offset > 0:
