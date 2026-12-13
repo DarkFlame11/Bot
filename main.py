@@ -145,7 +145,11 @@ STR = {
     # reply-меню
     "b_search": "🔍 Поиск", "b_random": "🎲 Случайный", "b_top": "🔥 Топ", "b_new": "🆕 Новое",
     "b_fav": "❤️ Избранное", "b_pl": "📋 Список Плейлистов", "b_donate": "💝 Донат", "b_lang": "🌐 Язык",
-    "b_hist": "🕘 Недавнее", "b_foryou": "✨ Для тебя", "b_bass": "🔊 Бас",
+    "b_hist": "🕘 Недавнее", "b_foryou": "✨ Для тебя", "b_bass": "🔊 Бас", "b_profile": "👤 Профиль",
+    "prof_since": "с нами с {d}", "prof_plays": "🎧 Прослушано: <b>{n}</b> · разных треков: <b>{u}</b>",
+    "prof_favs": "❤️ Избранное: <b>{f}</b> · 📋 Плейлисты: <b>{p}</b>",
+    "prof_top": "🎤 Любимый исполнитель: <b>{a}</b> ({c})",
+    "prof_empty": "Пока нет прослушиваний — включи любой трек 🎧",
     "hist_head": "🕘 <b>Недавно слушал</b>", "hist_none": "🕘 Пока пусто — включи любой трек, и он появится здесь.",
     "foryou_head": "✨ <b>Для тебя</b>\n<i>Подборка по твоим прослушиваниям и избранному</i>",
     "foryou_cold": "💡 Послушай несколько треков и добавь любимые в ❤️ — подборка станет точнее. Пока показываю популярное.",
@@ -190,11 +194,10 @@ STR = {
         "🎲 <b>Случайный</b> — удиви меня\n"
         "🔥 <b>Топ</b> — что слушают: неделя, месяц, всё время\n"
         "🆕 <b>Новое</b> — свежие добавления\n\n"
-        "👤 <b>Твоё</b>\n"
+        "✨ <b>Для тебя</b> — подборка по твоему вкусу\n"
+        "🔊 <b>Бас</b> — отдельный раздел тяжёлых треков\n\n"
+        "👤 <b>Профиль</b> — твоя статистика, плейлисты (до {max_pl}), недавнее, язык и донат\n"
         "❤️ <b>Избранное</b> — любимые треки\n"
-        "📋 <b>Плейлисты</b> — до {max_pl} своих подборок\n"
-        "💝 <b>Донат</b> — поддержать бота звёздами\n"
-        "🌐 <b>Язык</b> — Русский / English\n"
         "━━━━━━━━━━━━━━\n\n"
         "Просто напиши запрос в чат — и я найду трек 👇"
     ),
@@ -277,7 +280,11 @@ STR = {
     "err": "❌ Error",
     "b_search": "🔍 Search", "b_random": "🎲 Random", "b_top": "🔥 Top", "b_new": "🆕 New",
     "b_fav": "❤️ Favorites", "b_pl": "📋 Playlists", "b_donate": "💝 Donate", "b_lang": "🌐 Language",
-    "b_hist": "🕘 Recent", "b_foryou": "✨ For you", "b_bass": "🔊 Bass",
+    "b_hist": "🕘 Recent", "b_foryou": "✨ For you", "b_bass": "🔊 Bass", "b_profile": "👤 Profile",
+    "prof_since": "with us since {d}", "prof_plays": "🎧 Played: <b>{n}</b> · different tracks: <b>{u}</b>",
+    "prof_favs": "❤️ Favorites: <b>{f}</b> · 📋 Playlists: <b>{p}</b>",
+    "prof_top": "🎤 Favorite artist: <b>{a}</b> ({c})",
+    "prof_empty": "No plays yet — start any track 🎧",
     "hist_head": "🕘 <b>Recently played</b>", "hist_none": "🕘 Nothing yet — play any track and it will show up here.",
     "foryou_head": "✨ <b>For you</b>\n<i>Picked from your listening and favorites</i>",
     "foryou_cold": "💡 Listen to a few tracks and add favorites with ❤️ — picks get more accurate. Showing popular tracks for now.",
@@ -320,11 +327,10 @@ STR = {
         "🎲 <b>Random</b> — surprise me\n"
         "🔥 <b>Top</b> — what people listen to: week, month, all time\n"
         "🆕 <b>New</b> — latest additions\n\n"
-        "👤 <b>Yours</b>\n"
+        "✨ <b>For you</b> — picks based on your taste\n"
+        "🔊 <b>Bass</b> — a separate section of heavy tracks\n\n"
+        "👤 <b>Profile</b> — your stats, playlists (up to {max_pl}), recent, language and donate\n"
         "❤️ <b>Favorites</b> — your favorite tracks\n"
-        "📋 <b>Playlists</b> — up to {max_pl} collections\n"
-        "💝 <b>Donate</b> — support the bot with Stars\n"
-        "🌐 <b>Language</b> — Русский / English\n"
         "━━━━━━━━━━━━━━\n\n"
         "Just type a query in the chat and I'll find the track 👇"
     ),
@@ -898,10 +904,8 @@ def get_menu(uid) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[
         [t("b_search"), t("b_random")],
         [t("b_top"), t("b_new")],
-        [t("b_fav"), t("b_pl")],
-        [t("b_hist"), t("b_foryou")],
-        [t("b_bass")],
-        [t("b_donate"), t("b_lang")],
+        [t("b_foryou"), t("b_bass")],
+        [t("b_fav"), t("b_profile")],
     ], resize_keyboard=True, input_field_placeholder=tr(uid, "placeholder"))
 
 menu = get_menu("ru")
@@ -1787,10 +1791,77 @@ async def top_period_cb(c: types.CallbackQuery):
         logging.error(f"Ошибка в top_period_cb: {e}")
         await c.answer(tr(c.from_user.id, "err"), show_alert=True)
 
+# --- ПРОФИЛЬ ---
+PROFILE_BTNS = {"fav": "b_fav", "pl": "b_pl", "hist": "b_hist", "lang": "b_lang", "don": "b_donate"}
+
+async def _profile_text(uid: int, name: str) -> str:
+    async with db_pool.acquire() as conn:
+        st = await conn.fetchrow(
+            "SELECT (SELECT COUNT(*) FROM track_plays WHERE user_id=$1) AS plays, "
+            "(SELECT COUNT(DISTINCT track_id) FROM track_plays WHERE user_id=$1) AS uniq, "
+            "(SELECT COUNT(*) FROM favorites WHERE user_id=$1) AS favs, "
+            "(SELECT COUNT(*) FROM playlists WHERE user_id=$1) AS pls, "
+            "(SELECT joined_at FROM users WHERE user_id=$1) AS joined", uid)
+        top = await conn.fetchrow(
+            "SELECT t.artist, COUNT(*) AS c FROM track_plays p JOIN tracks t ON t.id = p.track_id "
+            "WHERE p.user_id=$1 AND t.artist IS NOT NULL AND t.artist NOT LIKE '@%' "
+            "AND lower(t.artist) NOT IN ('unknown', '') GROUP BY t.artist ORDER BY c DESC LIMIT 1", uid)
+    head = f"👤 <b>{html.escape(name or str(uid))}</b>"
+    if st['joined']:
+        head += " · " + tr(uid, "prof_since", d=_to_local_date(st['joined']).strftime('%d.%m.%Y'))
+    lines = [head, ""]
+    if st['plays']:
+        lines.append(tr(uid, "prof_plays", n=st['plays'], u=st['uniq']))
+        if top:
+            lines.append(tr(uid, "prof_top", a=html.escape(clean_artist(top['artist'])), c=top['c']))
+    else:
+        lines.append(tr(uid, "prof_empty"))
+    lines.append(tr(uid, "prof_favs", f=st['favs'], p=st['pls']))
+    return "\n".join(lines)
+
+def _profile_kb(uid: int) -> InlineKeyboardMarkup:
+    b = lambda key, cb: InlineKeyboardButton(text=tr(uid, key), callback_data=cb)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [b("b_fav", "pf_fav"), b("b_pl", "pf_pl")],
+        [b("b_hist", "pf_hist"), b("b_lang", "pf_lang")],
+        [b("b_donate", "pf_don")],
+    ])
+
+@dp.message(F.text.in_(btn_all("b_profile")))
+@dp.message(Command("profile"))
+async def profile_cmd(m: types.Message, state: FSMContext):
+    await state.clear()
+    try:
+        uid = m.from_user.id
+        await m.answer(await _profile_text(uid, m.from_user.first_name), reply_markup=_profile_kb(uid), parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Ошибка в profile_cmd: {e}")
+
+@dp.callback_query(F.data.startswith("pf_"))
+async def profile_cb(c: types.CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    try:
+        act = c.data[3:]
+        await c.answer()
+        if act == "fav":
+            await show_fav_page(uid, 0, c.message)
+        elif act == "pl":
+            await _pl_show(uid, c.message, state)
+        elif act == "hist":
+            await _hist_show(uid, c.message)
+        elif act == "lang":
+            await _lang_show(uid, c.message, state)
+        elif act == "don":
+            await _donate_show(uid, c.message, state)
+    except Exception as e:
+        logging.error(f"Ошибка в profile_cb: {e}")
+
 # --- НЕДАВНЕЕ / ДЛЯ ТЕБЯ / БАС ---
 @dp.message(F.text.in_(btn_all("b_hist")))
 async def hist_cmd(m: types.Message):
-    uid = m.from_user.id
+    await _hist_show(m.from_user.id, m)
+
+async def _hist_show(uid: int, m):
     try:
         async with db_pool.acquire() as conn:
             res = await conn.fetch(
@@ -2003,11 +2074,14 @@ async def rnd_pl_cb(c: types.CallbackQuery):
 
 @dp.message(F.text.in_(btn_all("b_pl")))
 async def spl(m: types.Message, state: FSMContext):
+    await _pl_show(uid, m, state)
+
+async def _pl_show(uid: int, m, state: FSMContext):
     await state.clear()
     pool = await get_db()
     try:
         async with pool.acquire() as conn:
-            res = await conn.fetch("SELECT id, name FROM playlists WHERE user_id=$1", m.from_user.id)
+            res = await conn.fetch("SELECT id, name FROM playlists WHERE user_id=$1", uid)
         count = len(res)
         rows = [
             [
@@ -2018,16 +2092,16 @@ async def spl(m: types.Message, state: FSMContext):
         ]
         if count < MAX_PLAYLISTS:
             rows.append([InlineKeyboardButton(
-                text=tr(m.from_user.id, "pls_new", c=count, m=MAX_PLAYLISTS), callback_data="plnew"
+                text=tr(uid, "pls_new", c=count, m=MAX_PLAYLISTS), callback_data="plnew"
             )])
         else:
             rows.append([InlineKeyboardButton(
-                text=tr(m.from_user.id, "pls_limit", m=MAX_PLAYLISTS), callback_data="noop"
+                text=tr(uid, "pls_limit", m=MAX_PLAYLISTS), callback_data="noop"
             )])
         if count:
-            text = tr(m.from_user.id, "pls_head", c=count, m=MAX_PLAYLISTS)
+            text = tr(uid, "pls_head", c=count, m=MAX_PLAYLISTS)
         else:
-            text = tr(m.from_user.id, "pls_none")
+            text = tr(uid, "pls_none")
         await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
     except Exception as e:
         logging.error(f"Ошибка в spl: {e}")
@@ -2298,8 +2372,11 @@ DONATE_MAX = 100000
 
 @dp.message(F.text.in_(btn_all("b_donate")))
 async def donate_start(m: types.Message, state: FSMContext):
+    await _donate_show(m.from_user.id, m, state)
+
+async def _donate_show(uid: int, m, state: FSMContext):
     await state.set_state(DonateForm.waiting_amount)
-    await m.answer(tr(m.from_user.id, "don_start", a=DONATE_MIN, b=DONATE_MAX), parse_mode="HTML")
+    await m.answer(tr(uid, "don_start", a=DONATE_MIN, b=DONATE_MAX), parse_mode="HTML")
 
 @dp.message(DonateForm.waiting_amount)
 async def donate_amount(m: types.Message, state: FSMContext):
@@ -3295,7 +3372,7 @@ async def _suggest_tracks(query: str, limit: int = 5):
         return []
 
 _MENU_TEXTS = set()
-for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang", "b_hist", "b_foryou", "b_bass"):
+for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang", "b_hist", "b_foryou", "b_bass", "b_profile"):
     _MENU_TEXTS |= btn_all(_k)
 _MENU_TEXTS.add("⭐️ Купить Stars")
 
@@ -3425,12 +3502,15 @@ async def inline_chosen(res: types.ChosenInlineResult):
 @dp.message(F.text.in_(btn_all("b_lang")))
 @dp.message(Command("language"))
 async def lang_cmd(m: types.Message, state: FSMContext):
+    await _lang_show(m.from_user.id, m, state)
+
+async def _lang_show(uid: int, m, state: FSMContext):
     await state.clear()
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang_ru"),
         InlineKeyboardButton(text="🇬🇧 English", callback_data="lang_en"),
     ]])
-    await m.answer(tr(m.from_user.id, "lang_choose"), reply_markup=kb)
+    await m.answer(tr(uid, "lang_choose"), reply_markup=kb)
 
 @dp.callback_query(F.data.startswith("lang_"))
 async def lang_set_cb(c: types.CallbackQuery):
