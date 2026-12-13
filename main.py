@@ -905,7 +905,7 @@ def get_menu(uid) -> ReplyKeyboardMarkup:
         [t("b_search"), t("b_random")],
         [t("b_top"), t("b_new")],
         [t("b_foryou"), t("b_bass")],
-        [t("b_fav"), t("b_profile")],
+        [t("b_profile")],
     ], resize_keyboard=True, input_field_placeholder=tr(uid, "placeholder"))
 
 menu = get_menu("ru")
