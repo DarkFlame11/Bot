@@ -1604,6 +1604,57 @@ _BASS_TAG_RE = re.compile(r"#(bass|bassboosted|басс?)\b", re.IGNORECASE)
 def _caption_is_bass(m: types.Message) -> bool:
     return bool(_BASS_TAG_RE.search((m.caption or "")))
 
+
+LOUD_TARGET = float(os.getenv("LOUD_TARGET", "-14"))     # ориентир громкости, LUFS
+LOUD_TOLERANCE = float(os.getenv("LOUD_TOLERANCE", "3"))  # допустимое отклонение, LU
+_LOUD_RE = re.compile(r"\bI:\s+(-?\d+(?:\.\d+)?)\s+LUFS")
+
+async def _measure_lufs(path: str):
+    """Интегральная громкость файла в LUFS через ffmpeg (None, если ffmpeg нет или не получилось)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-nostats", "-hide_banner", "-i", path,
+            "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
+        found = _LOUD_RE.findall(err.decode("utf-8", "ignore"))
+        return float(found[-1]) if found else None
+    except FileNotFoundError:
+        logging.info("Проверка громкости: ffmpeg не найден, пропускаю")
+    except Exception as e:
+        logging.info(f"Проверка громкости не удалась: {e}")
+    return None
+
+async def loudness_check(audio, label: str, is_bass: bool = False):
+    """Фоново меряет громкость нового трека и пишет админу, только если она сильно отличается от нормы."""
+    if not ADMIN_ID or not audio or (audio.file_size or 0) > 20 * 1024 * 1024:
+        return
+    import tempfile
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".audio", delete=False) as tf:
+            path = tf.name
+        await bot.download(audio.file_id, destination=path)
+        lufs = await _measure_lufs(path)
+        if lufs is None:
+            return
+        diff = lufs - LOUD_TARGET
+        if is_bass and diff > 0:
+            return   # бас может быть громче — это нормально
+        if abs(diff) <= LOUD_TOLERANCE:
+            return
+        word = "громче" if diff > 0 else "тише"
+        await bot.send_message(
+            ADMIN_ID,
+            f"🔈 <b>{html.escape(label)}</b>\nГромкость {lufs:.1f} LUFS — на {abs(diff):.0f} дБ {word} обычного ({LOUD_TARGET:.0f}). "
+            f"Слушатели могут заметить разницу.", parse_mode="HTML")
+    except Exception as e:
+        logging.info(f"loudness_check: {e}")
+    finally:
+        if path:
+            try: os.remove(path)
+            except Exception: pass
+
 @dp.channel_post(F.audio)
 async def save_track(m: types.Message):
     t = m.audio.title or "Unknown"
@@ -1618,6 +1669,7 @@ async def save_track(m: types.Message):
             )
         if new_id:
             asyncio.create_task(notify_missed_found(new_id, a, t))
+            asyncio.create_task(loudness_check(m.audio, format_track(a, t), bass))
         if new_id and ADMIN_ID:
             track_name = html.escape(format_track(a, t))
             await bot.send_message(
@@ -1644,6 +1696,7 @@ async def imp_track(m: types.Message):
             await m.answer(f"✅ Сохранено: {a} — {t}" + (" · 🔊 Бас" if _caption_is_bass(m) else ""))
             if new_id:
                 asyncio.create_task(notify_missed_found(new_id, a, t))
+                asyncio.create_task(loudness_check(m.audio, format_track(a, t), _caption_is_bass(m)))
         except Exception as e:
             logging.error(f"Ошибка импорта трека: {e}")
 
