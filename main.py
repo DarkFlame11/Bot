@@ -1658,10 +1658,11 @@ async def _measure_lufs(path: str):
         logging.info(f"Проверка громкости не удалась: {e}")
     return None
 
-async def loudness_check(audio, label: str, is_bass: bool = False):
-    """Фоново меряет громкость нового трека и пишет админу, только если она сильно отличается от нормы."""
-    if not ADMIN_ID or not audio or (audio.file_size or 0) > 20 * 1024 * 1024:
-        return
+async def _loud_problem(audio, is_bass: bool = False):
+    """Меряет громкость. Возвращает текст проблемы, если громкость сильно отличается от нормы, иначе None
+    (также None, если измерить не удалось — тогда трек сохраняем как обычно)."""
+    if not audio or (audio.file_size or 0) > 20 * 1024 * 1024:
+        return None
     import tempfile
     path = None
     try:
@@ -1670,23 +1671,66 @@ async def loudness_check(audio, label: str, is_bass: bool = False):
         await bot.download(audio.file_id, destination=path)
         lufs = await _measure_lufs(path)
         if lufs is None:
-            return
+            return None
         diff = lufs - LOUD_TARGET
-        if is_bass and diff > 0:
-            return   # бас может быть громче — это нормально
-        if abs(diff) <= LOUD_TOLERANCE:
-            return
+        if (is_bass and diff > 0) or abs(diff) <= LOUD_TOLERANCE:
+            return None
         word = "громче" if diff > 0 else "тише"
-        await bot.send_message(
-            ADMIN_ID,
-            f"🔈 <b>{html.escape(label)}</b>\nГромкость {lufs:.1f} LUFS — на {abs(diff):.0f} дБ {word} обычного ({LOUD_TARGET:.0f}). "
-            f"Слушатели могут заметить разницу.", parse_mode="HTML")
+        return f"Громкость {lufs:.1f} LUFS — на {abs(diff):.0f} дБ {word} обычного ({LOUD_TARGET:.0f})."
     except Exception as e:
-        logging.info(f"loudness_check: {e}")
+        logging.info(f"_loud_problem: {e}")
+        return None
     finally:
         if path:
             try: os.remove(path)
             except Exception: pass
+
+LOUD_HOLD: dict = {}   # ключ -> трек, ожидающий решения админа (в памяти; при перезапуске бота теряется)
+
+async def _hold_track(title, artist, file_id, bass, problem: str, source: str):
+    """Не сохраняем трек сразу: спрашиваем админа."""
+    import uuid as _uuid
+    key = _uuid.uuid4().hex[:10]
+    LOUD_HOLD[key] = {"t": title, "a": artist, "f": file_id, "b": bass}
+    if len(LOUD_HOLD) > 50:
+        LOUD_HOLD.pop(next(iter(LOUD_HOLD)))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Сохранить всё равно", callback_data=f"ld_ok_{key}"),
+        InlineKeyboardButton(text="🗑 Не сохранять", callback_data=f"ld_no_{key}"),
+    ]])
+    await bot.send_message(
+        ADMIN_ID,
+        f"🔈 <b>Трек не сохранён: {html.escape(format_track(artist, title))}</b>\n{problem}\n"
+        f"({source}) Слушатели заметят разницу. Что делаем?",
+        parse_mode="HTML", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("ld_"))
+async def loud_hold_cb(c: types.CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer()
+        return
+    try:
+        _, act, key = c.data.split("_", 2)
+        tr_ = LOUD_HOLD.pop(key, None)
+        if not tr_:
+            await c.answer("Устарело (бот перезапускался) — пришли трек заново", show_alert=True)
+            return
+        if act == "no":
+            await c.message.edit_text(c.message.html_text.replace("Трек не сохранён", "Отклонён, не сохранён") if c.message.html_text else "Отклонён", parse_mode="HTML")
+            await c.answer("Не сохранён")
+            return
+        async with db_pool.acquire() as conn:
+            new_id = await conn.fetchval(
+                "INSERT INTO tracks (title, artist, file_id, is_bass) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id",
+                tr_["t"], tr_["a"], tr_["f"], tr_["b"])
+        await c.answer("Сохранён" if new_id else "Уже есть")
+        await c.message.edit_text(
+            f"✅ Сохранён: <b>{html.escape(format_track(tr_['a'], tr_['t']))}</b>" + ("" if new_id else " (уже был)"),
+            parse_mode="HTML")
+        if new_id:
+            asyncio.create_task(notify_missed_found(new_id, tr_["a"], tr_["t"]))
+    except Exception as e:
+        logging.error(f"loud_hold_cb: {e}")
 
 @dp.channel_post(F.audio)
 async def save_track(m: types.Message):
@@ -1695,6 +1739,10 @@ async def save_track(m: types.Message):
     f = m.audio.file_id
     bass = _caption_is_bass(m)
     try:
+        problem = await _loud_problem(m.audio, bass) if ADMIN_ID else None
+        if problem:
+            await _hold_track(t, a, f, bass, problem, "из канала")
+            return
         async with db_pool.acquire() as conn:
             new_id = await conn.fetchval(
                 "INSERT INTO tracks (title, artist, file_id, is_bass) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id",
@@ -1702,7 +1750,6 @@ async def save_track(m: types.Message):
             )
         if new_id:
             asyncio.create_task(notify_missed_found(new_id, a, t))
-            asyncio.create_task(loudness_check(m.audio, format_track(a, t), bass))
         if new_id and ADMIN_ID:
             track_name = html.escape(format_track(a, t))
             await bot.send_message(
@@ -1725,11 +1772,14 @@ async def imp_track(m: types.Message):
             if await conn.fetchval("SELECT 1 FROM tracks WHERE file_id=$1", f):
                 await m.answer("⚠️ Уже есть")
                 return
+            problem = await _loud_problem(m.audio, _caption_is_bass(m))
+            if problem:
+                await _hold_track(t, a, f, _caption_is_bass(m), problem, "загружен тебе")
+                return
             new_id = await conn.fetchval("INSERT INTO tracks (title, artist, file_id, is_bass) VALUES ($1, $2, $3, $4) RETURNING id", t, a, f, _caption_is_bass(m))
             await m.answer(f"✅ Сохранено: {a} — {t}" + (" · 🔊 Бас" if _caption_is_bass(m) else ""))
             if new_id:
                 asyncio.create_task(notify_missed_found(new_id, a, t))
-                asyncio.create_task(loudness_check(m.audio, format_track(a, t), _caption_is_bass(m)))
         except Exception as e:
             logging.error(f"Ошибка импорта трека: {e}")
 
