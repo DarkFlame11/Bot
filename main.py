@@ -3223,15 +3223,8 @@ def track_buttons(res, side=None, prefix="", cb=None) -> list:
         for r in res:
             rows.append([InlineKeyboardButton(text=_track_label(r, 44), callback_data=f"track_{r['id']}"), side(r)])
         return rows
-    btns = [(len(_track_label(r)), InlineKeyboardButton(text=_track_label(r), callback_data=f"track_{r['id']}")) for r in res]
-    i = 0
-    while i < len(btns):
-        if i + 1 < len(btns) and btns[i][0] <= SEARCH_SHORT_LABEL and btns[i + 1][0] <= SEARCH_SHORT_LABEL:
-            rows.append([btns[i][1], btns[i + 1][1]])
-            i += 2
-        else:
-            rows.append([btns[i][1]])
-            i += 1
+    for r in res:   # каждый трек — отдельная строка на всю ширину
+        rows.append([InlineKeyboardButton(text=_track_label(r), callback_data=f"track_{r['id']}")])
     return rows
 
 def _cb_text(text: str, max_bytes: int) -> str:
