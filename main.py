@@ -583,6 +583,24 @@ class SubscriptionMiddleware(BaseMiddleware):
 
 CHANNEL_MEMBER_STATUSES = {"creator", "administrator", "member", "restricted"}
 
+@dp.my_chat_member()
+async def bot_chat_status(update: types.ChatMemberUpdated):
+    """Telegram сам сообщает, когда человек блокирует бота или разблокирует его — обновляем is_active сразу."""
+    try:
+        if update.chat.type != "private":
+            return
+        st = getattr(update.new_chat_member, "status", "")
+        if st in ("kicked", "left"):
+            val = False
+        elif st == "member":
+            val = True
+        else:
+            return
+        async with db_pool.acquire() as conn:
+            await conn.execute("UPDATE users SET is_active=$2 WHERE user_id=$1", update.chat.id, val)
+    except Exception as e:
+        logging.warning(f"bot_chat_status: {e}")
+
 @dp.chat_member()
 async def channel_member_update(update: types.ChatMemberUpdated):
     """Блокирует пользователя в канале, если он вышел из него."""
@@ -1560,6 +1578,12 @@ async def _send_missed_found(track_id: int, artist: str, title: str, hits: list)
                                    parse_mode="HTML", reply_markup=kb)
             sent += 1
         except Exception as e:
+            if any(w in str(e).lower() for w in ("blocked", "deactivated", "forbidden", "chat not found")):
+                try:
+                    async with db_pool.acquire() as conn:
+                        await conn.execute("UPDATE users SET is_active=FALSE WHERE user_id=$1", uid)
+                except Exception:
+                    pass
             logging.info(f"Не удалось уведомить {uid} о новом треке: {e}")
         await asyncio.sleep(0.05)
     return sent
@@ -1607,6 +1631,7 @@ def _caption_is_bass(m: types.Message) -> bool:
 
 LOUD_TARGET = float(os.getenv("LOUD_TARGET", "-14"))     # ориентир громкости, LUFS
 LOUD_TOLERANCE = float(os.getenv("LOUD_TOLERANCE", "3"))  # допустимое отклонение, LU
+_LOUD_WARNED = False
 _LOUD_RE = re.compile(r"\bI:\s+(-?\d+(?:\.\d+)?)\s+LUFS")
 
 async def _measure_lufs(path: str):
@@ -1620,7 +1645,15 @@ async def _measure_lufs(path: str):
         found = _LOUD_RE.findall(err.decode("utf-8", "ignore"))
         return float(found[-1]) if found else None
     except FileNotFoundError:
-        logging.info("Проверка громкости: ffmpeg не найден, пропускаю")
+        logging.warning("Проверка громкости: ffmpeg не найден, пропускаю")
+        global _LOUD_WARNED
+        if not _LOUD_WARNED and ADMIN_ID:
+            _LOUD_WARNED = True
+            try:
+                await bot.send_message(ADMIN_ID, "🔈 Проверка громкости не работает: на сервере нет ffmpeg. "
+                                       "Добавь в Railway → Variables переменную NIXPACKS_PKGS = ffmpeg и передеплой.")
+            except Exception:
+                pass
     except Exception as e:
         logging.info(f"Проверка громкости не удалась: {e}")
     return None
@@ -6114,6 +6147,7 @@ async def main():
         "channel_post",
         "pre_checkout_query",
         "chat_member",
+        "my_chat_member",
         "inline_query",
         "chosen_inline_result",
     ]
