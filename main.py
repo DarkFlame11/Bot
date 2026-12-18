@@ -81,21 +81,26 @@ async def init_db_pool():
 async def get_db():
     return db_pool
 
+MENU_VER = int(os.environ.get("MENU_VER", "1"))   # версия главного меню; увеличь, когда меняешь кнопки
+
 async def register_user(user: types.User):
+    """Возвращает версию меню, которую видит пользователь (None — если не удалось узнать)."""
     try:
         async with db_pool.acquire() as conn:
-            await conn.execute("""
-                INSERT INTO users (user_id, username, first_name, last_name)
-                VALUES ($1, $2, $3, $4)
+            return await conn.fetchval("""
+                INSERT INTO users (user_id, username, first_name, last_name, menu_ver)
+                VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (user_id) DO UPDATE SET
                     username = EXCLUDED.username,
                     first_name = EXCLUDED.first_name,
                     last_name = EXCLUDED.last_name,
                     last_seen = CURRENT_TIMESTAMP,
                     is_active = TRUE
-            """, user.id, user.username, user.first_name, user.last_name)
+                RETURNING menu_ver
+            """, user.id, user.username, user.first_name, user.last_name, MENU_VER)
     except Exception as e:
         logging.error(f"Ошибка регистрации пользователя: {e}")
+        return None
 
 # --- ЯЗЫКИ (RU / EN) ---
 # Язык берётся из выбора пользователя (users.lang). Если не выбирал — по языку Telegram.
@@ -166,6 +171,7 @@ STR = {
     "bass_head": "🔊 <b>Бас</b> · {mode}", "bass_none": "🔊 Раздел «Бас» пока пуст — скоро здесь появятся треки.",
     "bass_top": "🔥 Топ", "bass_new": "🆕 Новое", "bass_rnd": "🎲 Случайный бас",
     "placeholder": "🔍 Название трека или исполнитель…",
+    "menu_updated": "🔄 Меню обновлено — загляни в «👤 Профиль» и «🔊 Бас» 🎧",
     # подписка
     "gate_text": "🔒 Доступ к боту только для подписчиков канала <b>{title}</b>.\n\nПодпишись и нажми «Я подписался» — и сразу продолжим.",
     "gate_title": "наш канал", "gate_open": "📢 Открыть канал", "gate_done": "✅ Я подписался",
@@ -314,6 +320,7 @@ STR = {
     "bass_head": "🔊 <b>Bass</b> · {mode}", "bass_none": "🔊 The Bass section is empty for now — tracks are coming soon.",
     "bass_top": "🔥 Top", "bass_new": "🆕 New", "bass_rnd": "🎲 Random bass",
     "placeholder": "🔍 Track title or artist…",
+    "menu_updated": "🔄 Menu updated — check out “👤 Profile” and “🔊 Bass” 🎧",
     "gate_text": "🔒 The bot is only for subscribers of the channel <b>{title}</b>.\n\nSubscribe and tap “I subscribed” — and we'll continue right away.",
     "gate_title": "our channel", "gate_open": "📢 Open channel", "gate_done": "✅ I subscribed",
     "sub_ok_alert": "✅ Subscription confirmed!",
@@ -446,10 +453,22 @@ class RegisterUserMiddleware(BaseMiddleware):
             user = event.from_user
         elif isinstance(event, types.CallbackQuery) and event.from_user:
             user = event.from_user
+        ver = None
         if user and not user.is_bot:
-            await register_user(user)
+            ver = await register_user(user)
             await get_lang(user)
-        return await handler(event, data)
+        result = await handler(event, data)
+        # Меню (кнопки внизу) обновляется только когда бот присылает клавиатуру: один раз показываем новое меню без /start
+        if (ver is not None and ver < MENU_VER and isinstance(event, types.Message)
+                and event.chat.type == "private"):
+            try:
+                if not (event.text or "").startswith("/start"):   # /start сам присылает меню
+                    await event.answer(tr(user.id, "menu_updated"), reply_markup=get_menu(user.id))
+                async with db_pool.acquire() as conn:
+                    await conn.execute("UPDATE users SET menu_ver=$2 WHERE user_id=$1 AND COALESCE(menu_ver,0)<$2", user.id, MENU_VER)
+            except Exception as e:
+                logging.info(f"Не удалось обновить меню у {user.id}: {e}")
+        return result
 
 # --- ГЕЙТ ПОДПИСКИ НА КАНАЛ ---
 SUB_CACHE: dict[int, tuple[bool, float]] = {}
@@ -762,6 +781,7 @@ async def init_db():
             )
         """)
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS lang TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS menu_ver INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_remind BOOLEAN DEFAULT TRUE")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_reminded_on DATE")
         await conn.execute("""
@@ -3229,12 +3249,14 @@ async def broadcast_send(m: types.Message, state: FSMContext):
         sent = 0
         failed = 0
         blocked = 0
+        menu_ok = []
         status_msg = await m.answer(f"📤 Отправляю... 0/{total}")
         for i, row in enumerate(users):
             uid = row['user_id']
             try:
-                await m.copy_to(uid)
+                await m.copy_to(uid, reply_markup=get_menu(uid))   # заодно обновляем меню у всех
                 sent += 1
+                menu_ok.append(uid)
             except Exception as e:
                 err_text = str(e).lower()
                 if any(w in err_text for w in ("blocked", "deactivated", "not found", "forbidden", "chat not found")):
@@ -3249,6 +3271,12 @@ async def broadcast_send(m: types.Message, state: FSMContext):
                 except Exception:
                     pass
             await asyncio.sleep(0.05)
+        if menu_ok:
+            try:
+                async with db_pool.acquire() as conn:
+                    await conn.execute("UPDATE users SET menu_ver=$2 WHERE user_id = ANY($1::bigint[])", menu_ok, MENU_VER)
+            except Exception as e:
+                logging.warning(f"menu_ver после рассылки: {e}")
         await status_msg.edit_text(
             f"✅ <b>Рассылка завершена!</b>\n\n"
             f"📤 Отправлено: {sent}\n"
