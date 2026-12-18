@@ -81,7 +81,7 @@ async def init_db_pool():
 async def get_db():
     return db_pool
 
-MENU_VER = int(os.environ.get("MENU_VER", "1"))   # версия главного меню; увеличь, когда меняешь кнопки
+MENU_VER = int(os.environ.get("MENU_VER", "2"))   # версия главного меню; увеличь, когда меняешь кнопки
 
 async def register_user(user: types.User):
     """Возвращает версию меню, которую видит пользователь (None — если не удалось узнать)."""
@@ -171,7 +171,7 @@ STR = {
     "bass_head": "🔊 <b>Бас</b> · {mode}", "bass_none": "🔊 Раздел «Бас» пока пуст — скоро здесь появятся треки.",
     "bass_top": "🔥 Топ", "bass_new": "🆕 Новое", "bass_rnd": "🎲 Случайный бас",
     "placeholder": "🔍 Название трека или исполнитель…",
-    "menu_updated": "🔄 Меню обновлено — загляни в «👤 Профиль» и «🔊 Бас» 🎧",
+    "menu_updated": "✨ В боте новое: «🏆 Победители» голосований, «👤 Профиль» с серией 🔥 и раздел «🔊 Бас» 🎧",
     # подписка
     "gate_text": "🔒 Доступ к боту только для подписчиков канала <b>{title}</b>.\n\nПодпишись и нажми «Я подписался» — и сразу продолжим.",
     "gate_title": "наш канал", "gate_open": "📢 Открыть канал", "gate_done": "✅ Я подписался",
@@ -320,7 +320,7 @@ STR = {
     "bass_head": "🔊 <b>Bass</b> · {mode}", "bass_none": "🔊 The Bass section is empty for now — tracks are coming soon.",
     "bass_top": "🔥 Top", "bass_new": "🆕 New", "bass_rnd": "🎲 Random bass",
     "placeholder": "🔍 Track title or artist…",
-    "menu_updated": "🔄 Menu updated — check out “👤 Profile” and “🔊 Bass” 🎧",
+    "menu_updated": "✨ New in the bot: “🏆 Winners” of the votes, “👤 Profile” with a streak 🔥 and a “🔊 Bass” section 🎧",
     "gate_text": "🔒 The bot is only for subscribers of the channel <b>{title}</b>.\n\nSubscribe and tap “I subscribed” — and we'll continue right away.",
     "gate_title": "our channel", "gate_open": "📢 Open channel", "gate_done": "✅ I subscribed",
     "sub_ok_alert": "✅ Subscription confirmed!",
@@ -458,16 +458,6 @@ class RegisterUserMiddleware(BaseMiddleware):
             ver = await register_user(user)
             await get_lang(user)
         result = await handler(event, data)
-        # Меню (кнопки внизу) обновляется только когда бот присылает клавиатуру: один раз показываем новое меню без /start
-        if (ver is not None and ver < MENU_VER and isinstance(event, types.Message)
-                and event.chat.type == "private"):
-            try:
-                if not (event.text or "").startswith("/start"):   # /start сам присылает меню
-                    await event.answer(tr(user.id, "menu_updated"), reply_markup=get_menu(user.id))
-                async with db_pool.acquire() as conn:
-                    await conn.execute("UPDATE users SET menu_ver=$2 WHERE user_id=$1 AND COALESCE(menu_ver,0)<$2", user.id, MENU_VER)
-            except Exception as e:
-                logging.info(f"Не удалось обновить меню у {user.id}: {e}")
         return result
 
 # --- ГЕЙТ ПОДПИСКИ НА КАНАЛ ---
@@ -972,7 +962,7 @@ def get_menu(uid) -> ReplyKeyboardMarkup:
         [t("b_search"), t("b_random")],
         [t("b_top"), t("b_new")],
         [t("b_foryou"), t("b_bass")],
-        [t("b_profile")],
+        [t("b_profile"), t("b_winners")],
     ], resize_keyboard=True, input_field_placeholder=tr(uid, "placeholder"))
 
 menu = get_menu("ru")
@@ -2042,7 +2032,8 @@ async def _profile_text(uid: int, name: str) -> str:
             "WHERE p.user_id=$1 AND t.artist IS NOT NULL AND t.artist NOT LIKE '@%' "
             "AND lower(t.artist) NOT IN ('unknown', '') GROUP BY t.artist ORDER BY c DESC LIMIT 1", uid)
         stamps = await conn.fetch(
-            "SELECT played_at FROM track_plays WHERE user_id=$1 ORDER BY played_at DESC LIMIT 20000", uid)
+            "SELECT DISTINCT date_trunc('minute', played_at) AS played_at FROM track_plays "
+            "WHERE user_id=$1 AND played_at >= CURRENT_TIMESTAMP - INTERVAL '400 days'", uid)
     tz_days = {_to_local_date(r['played_at']) for r in stamps}
     SEP = "━━━━━━━━━━━━━━"
     head = f"👤 <b>{html.escape(name or str(uid))}</b>"
@@ -2166,6 +2157,7 @@ async def _winners_view(uid: int, tab: str, page: int):
     kb_rows.append(tabs[2:])
     return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
+@dp.message(F.text.in_(btn_all("b_winners")))
 @dp.message(Command("winners"))
 async def winners_cmd(m: types.Message):
     try:
@@ -2200,7 +2192,7 @@ async def send_streak_reminders() -> int:
     today = datetime.datetime.now(tz).date()
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT DISTINCT p.user_id, date_trunc('hour', p.played_at) AS h FROM track_plays p "
+            "SELECT DISTINCT p.user_id, date_trunc('minute', p.played_at) AS h FROM track_plays p "
             "JOIN users u ON u.user_id = p.user_id "
             "WHERE p.played_at >= CURRENT_TIMESTAMP - INTERVAL '120 days' AND u.is_active = TRUE "
             "AND COALESCE(u.streak_remind, TRUE) AND u.streak_reminded_on IS DISTINCT FROM $1", today)
@@ -3878,7 +3870,7 @@ async def _suggest_tracks(query: str, limit: int = 5):
         return []
 
 _MENU_TEXTS = set()
-for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang", "b_hist", "b_foryou", "b_bass", "b_profile"):
+for _k in ("b_search", "b_random", "b_top", "b_new", "b_fav", "b_pl", "b_donate", "b_lang", "b_hist", "b_foryou", "b_bass", "b_profile", "b_winners"):
     _MENU_TEXTS |= btn_all(_k)
 _MENU_TEXTS.add("⭐️ Купить Stars")
 
