@@ -4537,7 +4537,41 @@ async def _do_close_vote(session: dict):
             )
         except Exception as e:
             logging.warning(f"Не удалось обновить сообщение в канале: {e}")
+    await _post_winner(session, rows)
     return rows
+
+async def _post_winner(session: dict, rows):
+    """Отдельный пост в канал: аудио победителя с подписью (ответом на пост голосования), чтобы пришло уведомление."""
+    try:
+        chat_id = session.get('channel_chat_id')
+        if not chat_id or not rows:
+            return
+        total = sum(r['vote_count'] for r in rows)
+        w = rows[0]
+        if total <= 0 or w['vote_count'] <= 0:
+            return
+        async with db_pool.acquire() as conn:
+            fid = await conn.fetchval("SELECT file_id FROM tracks WHERE id=$1", w['track_id'])
+        if not fid:
+            return
+        label = _vote_short_label(session['vote_type'], session['period'])
+        caption = (
+            f"🏆 <b>{html.escape(label)}</b>\n\n"
+            f"👑 <b>{html.escape(format_track(w['artist'], w['title']))}</b>\n"
+            f"{_votes_word(w['vote_count'])} из {total} ({round(w['vote_count'] / total * 100)}%)\n\n"
+            f"Спасибо всем, кто голосовал 🎧"
+        )
+        kwargs = {}
+        if session.get('channel_message_id'):
+            kwargs = {"reply_to_message_id": session['channel_message_id'], "allow_sending_without_reply": True}
+        await bot.send_audio(chat_id, fid, caption=caption, parse_mode="HTML", **kwargs)
+    except Exception as e:
+        logging.warning(f"Не удалось опубликовать победителя в канале: {e}")
+        if ADMIN_ID:
+            try:
+                await bot.send_message(ADMIN_ID, f"⚠️ Голосование закрыто, но пост с победителем в канал не опубликовался: {e}")
+            except Exception:
+                pass
 
 async def _close_vote(m: types.Message, vote_type: str):
     if m.from_user.id != ADMIN_ID: return
