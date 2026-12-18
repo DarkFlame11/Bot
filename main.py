@@ -155,6 +155,8 @@ STR = {
     "rem_msg": "🔥 Твоя серия — <b>{n} {d}</b>, и она скоро погаснет!\n\nВключи любой трек до конца дня, чтобы сохранить её.",
     "rem_btn_play": "🎲 Включить случайный", "rem_btn_off": "🔕 Не напоминать",
     "rem_off_done": "🔕 Напоминания выключены. Включить обратно можно в профиле.",
+    "b_winners": "🏆 Победители", "win_title": "🏆 <b>Победители голосований</b> · {tab}", "win_none": "Пока нет победителей в этой вкладке.",
+    "win_t_week": "Неделя", "win_t_day": "День", "win_t_bass": "Бас", "win_t_artist": "Артисты",
     "rem_toggle_on": "🔔 Напоминать о серии: вкл", "rem_toggle_off": "🔕 Напоминать о серии: выкл",
     "rem_on_toast": "🔔 Напоминания включены", "rem_off_toast": "🔕 Напоминания выключены",
     "hist_head": "🕘 <b>Недавно слушал</b>", "hist_none": "🕘 Пока пусто — включи любой трек, и он появится здесь.",
@@ -301,6 +303,8 @@ STR = {
     "rem_msg": "🔥 Your streak is <b>{n} {d}</b> and it's about to go out!\n\nPlay any track before the day ends to keep it.",
     "rem_btn_play": "🎲 Play a random one", "rem_btn_off": "🔕 Stop reminders",
     "rem_off_done": "🔕 Reminders are off. You can turn them back on in your profile.",
+    "b_winners": "🏆 Winners", "win_title": "🏆 <b>Vote winners</b> · {tab}", "win_none": "No winners in this tab yet.",
+    "win_t_week": "Week", "win_t_day": "Day", "win_t_bass": "Bass", "win_t_artist": "Artists",
     "rem_toggle_on": "🔔 Streak reminders: on", "rem_toggle_off": "🔕 Streak reminders: off",
     "rem_on_toast": "🔔 Reminders on", "rem_off_toast": "🔕 Reminders off",
     "hist_head": "🕘 <b>Recently played</b>", "hist_none": "🕘 Nothing yet — play any track and it will show up here.",
@@ -846,6 +850,7 @@ async def init_db():
         await conn.execute(
             "ALTER TABLE vote_sessions ADD COLUMN IF NOT EXISTS closes_at TIMESTAMP"
         )
+        await conn.execute("ALTER TABLE vote_sessions ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP")
         await conn.execute(
             "ALTER TABLE tracks ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
         )
@@ -953,7 +958,11 @@ def get_menu(uid) -> ReplyKeyboardMarkup:
 menu = get_menu("ru")
 
 def clean_artist(a):
-    return "" if a and a.startswith("@") else (a or "")
+    """Ник вместо исполнителя (например «@channel», даже с пробелами/невидимыми символами спереди) не считаем исполнителем."""
+    a = a or ""
+    if "@" in a and not re.sub(r"\b(?:via|by|from|от)\b|[\W_]+", "", re.sub(r"@\w+", "", a), flags=re.I):
+        return ""
+    return "" if re.sub(r"^[^\w@]+", "", a).startswith("@") else a
 
 def format_track(a, t):
     return f"{a} — {t}" if clean_artist(a) else t
@@ -2033,7 +2042,8 @@ def _profile_kb(uid: int, remind: bool = True) -> InlineKeyboardMarkup:
     b = lambda key, cb: InlineKeyboardButton(text=tr(uid, key), callback_data=cb)
     return InlineKeyboardMarkup(inline_keyboard=[
         [b("b_fav", "pf_fav"), b("b_pl", "pf_pl")],
-        [b("b_hist", "pf_hist"), b("b_lang", "pf_lang")],
+        [b("b_hist", "pf_hist"), b("b_winners", "pf_win")],
+        [b("b_lang", "pf_lang")],
         [b("rem_toggle_on" if remind else "rem_toggle_off", "pf_rem")],
         [b("b_donate", "pf_don")],
     ])
@@ -2078,12 +2088,86 @@ async def profile_cb(c: types.CallbackQuery, state: FSMContext):
             await _pl_show(uid, c.message, state)
         elif act == "hist":
             await _hist_show(uid, c.message)
+        elif act == "win":
+            text, kb = await _winners_view(uid, "week", 0)
+            await c.message.answer(text, reply_markup=kb, parse_mode="HTML")
         elif act == "lang":
             await _lang_show(uid, c.message, state)
         elif act == "don":
             await _donate_show(uid, c.message, state)
     except Exception as e:
         logging.error(f"Ошибка в profile_cb: {e}")
+
+# --- ПОБЕДИТЕЛИ ГОЛОСОВАНИЙ ---
+WIN_TABS = ("week", "day", "bass", "artist")
+WIN_PAGE = 8
+
+async def _winners_view(uid: int, tab: str, page: int):
+    if tab not in WIN_TABS:
+        tab = "week"
+    page = max(page, 0)
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT * FROM (
+                SELECT DISTINCT ON (s.id) s.id AS sid, s.period, t.id AS tid, t.artist, t.title, COUNT(v.id) AS cnt,
+                       COALESCE(s.closed_at, s.closes_at, s.created_at) AS dt
+                FROM vote_sessions s
+                JOIN votes v ON v.session_id = s.id
+                JOIN tracks t ON t.id = v.track_id
+                WHERE s.status = 'closed' AND s.vote_type = $1
+                GROUP BY s.id, s.period, t.id, t.artist, t.title, s.closed_at, s.closes_at, s.created_at
+                ORDER BY s.id, COUNT(v.id) DESC, t.id
+            ) w ORDER BY dt DESC, sid DESC LIMIT $2 OFFSET $3
+        """, tab, WIN_PAGE + 1, page * WIN_PAGE)
+    more = len(rows) > WIN_PAGE
+    rows = rows[:WIN_PAGE]
+    title = tr(uid, "win_title", tab=tr(uid, f"win_t_{tab}"))
+    if not rows and page == 0:
+        text = title + "\n\n" + tr(uid, "win_none")
+    else:
+        blocks = []
+        for i, r in enumerate(rows):
+            d = _to_local_date(r['dt']).strftime('%d.%m.%y') if r['dt'] else ""
+            extra = f"🗳 {r['cnt']}" + (f" · {d}" if d else "")
+            if tab == "artist":
+                extra = (html.escape(r['period']) + " · " if r['period'] else "") + extra
+            blocks.append(track_line(i, r['artist'], r['title'], extra=extra))
+        text = title + "\n\n" + "\n\n".join(blocks) + "\n\n" + tr(uid, "tap_listen")
+    tabs = [InlineKeyboardButton(text=("✅ " if t == tab else "") + tr(uid, f"win_t_{t}"), callback_data=f"wn_{t}_0") for t in WIN_TABS]
+    kb_rows = num_buttons([r['tid'] for r in rows])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"wn_{tab}_{page - 1}"))
+    if more:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"wn_{tab}_{page + 1}"))
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append(tabs[:2])
+    kb_rows.append(tabs[2:])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+@dp.message(Command("winners"))
+async def winners_cmd(m: types.Message):
+    try:
+        text, kb = await _winners_view(m.from_user.id, "week", 0)
+        await m.answer(text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Ошибка в winners_cmd: {e}")
+
+@dp.callback_query(F.data.startswith("wn_"))
+async def winners_cb(c: types.CallbackQuery):
+    try:
+        _, tab, page = c.data.split("_")
+        text, kb = await _winners_view(c.from_user.id, tab, int(page))
+        try:
+            await c.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                raise
+        await c.answer()
+    except Exception as e:
+        logging.error(f"Ошибка в winners_cb: {e}")
+        await c.answer(tr(c.from_user.id, "err"), show_alert=True)
 
 # --- НАПОМИНАНИЯ О СЕРИИ ---
 STREAK_REMIND_HOUR = int(os.environ.get("STREAK_REMIND_HOUR", "20"))   # во сколько напоминать (по времени бота)
@@ -4417,7 +4501,7 @@ async def _start_vote(m: types.Message, vote_type: str, limit: int, hours: int =
 async def _do_close_vote(session: dict):
     """Закрыть голосование по объекту сессии (используется вручную и авто-таймером)."""
     async with db_pool.acquire() as conn:
-        await conn.execute("UPDATE vote_sessions SET status='closed' WHERE id=$1", session['id'])
+        await conn.execute("UPDATE vote_sessions SET status='closed', closed_at=(NOW() AT TIME ZONE 'UTC') WHERE id=$1", session['id'])
     rows = await get_vote_counts(session['id'])
     text = build_vote_text(session['vote_type'], session['period'], rows, closed=True,
                            closes_at=session.get('closes_at'), created_at=session.get('created_at'))
