@@ -939,6 +939,9 @@ class BuyStarsForm(StatesGroup):
 class ReqDraftForm(StatesGroup):
     waiting_text = State()
 
+class MgReplaceForm(StatesGroup):
+    waiting_audio = State()
+
 class MissedLinkForm(StatesGroup):
     waiting_query = State()
 
@@ -1778,6 +1781,86 @@ async def save_track(m: types.Message):
             )
     except Exception as e:
         logging.error(f"Ошибка сохранения трека: {e}")
+
+RP_HOLD: dict = {}   # замены файла, ожидающие решения из-за громкости (в памяти)
+
+async def _apply_replace(m: types.Message, tid, f, title, artist, key, page):
+    async with db_pool.acquire() as conn:
+        found = await conn.fetchval("UPDATE tracks SET file_id=$2, title=$3, artist=$4 WHERE id=$1 RETURNING id", tid, f, title, artist)
+    if not found:
+        await m.answer("❌ Трек уже удалён")
+        return
+    await m.answer(f"✅ Файл заменён: {format_track(artist, title)}")
+    if key in MG_VIEWS:
+        card = await _mg_card(key, page, tid)
+        if card:
+            await m.answer(card[0], reply_markup=card[1], parse_mode="HTML")
+
+@dp.callback_query(F.data.startswith("rp_"))
+async def mg_replace_hold_cb(c: types.CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer()
+        return
+    try:
+        _, act, hk = c.data.split("_", 2)
+        h = RP_HOLD.pop(hk, None)
+        if not h:
+            await c.answer("Устарело (бот перезапускался) — начни замену заново", show_alert=True)
+            return
+        await c.answer()
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        if act == "no":
+            await c.message.answer("Отменено, файл не заменён.")
+            return
+        await _apply_replace(c.message, h["tid"], h["f"], h["t"], h["a"], h["key"], h["page"])
+    except Exception as e:
+        logging.error(f"mg_replace_hold_cb: {e}")
+
+@dp.message(MgReplaceForm.waiting_audio, F.audio)
+async def mg_replace_audio(m: types.Message, state: FSMContext):
+    if m.from_user.id != ADMIN_ID:
+        return
+    try:
+        data = await state.get_data()
+        tid = data.get("rp_tid")
+        f = m.audio.file_id
+        async with db_pool.acquire() as conn:
+            old = await conn.fetchrow("SELECT id, file_id, title, artist, is_bass FROM tracks WHERE id=$1", tid)
+            if not old:
+                await state.clear()
+                await m.answer("❌ Трек уже удалён")
+                return
+            if old['file_id'] == f:
+                await m.answer("⚠️ Это тот же файл, что уже стоит. Пришли другой или /cancel")
+                return
+            dup = await conn.fetchval("SELECT id FROM tracks WHERE file_id=$1 AND id<>$2", f, tid)
+            if dup:
+                await m.answer(f"⚠️ Такой файл уже есть как другой трек (#{dup}). Пришли другой или /cancel")
+                return
+        title = (m.audio.title or "").strip() or old['title']
+        artist = (m.audio.performer or "").strip() or old['artist']
+        await state.clear()
+        problem = await _loud_problem(m.audio, bool(old['is_bass']))
+        if problem:
+            import uuid as _uuid
+            hk = _uuid.uuid4().hex[:10]
+            RP_HOLD[hk] = {"tid": tid, "f": f, "t": title, "a": artist, "key": data.get("rp_key"), "page": data.get("rp_page", 0)}
+            if len(RP_HOLD) > 30:
+                RP_HOLD.pop(next(iter(RP_HOLD)))
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Заменить всё равно", callback_data=f"rp_ok_{hk}"),
+                InlineKeyboardButton(text="🗑 Не заменять", callback_data=f"rp_no_{hk}"),
+            ]])
+            await m.answer(f"🔈 <b>Файл не заменён: {html.escape(format_track(artist, title))}</b>\n{problem}\n"
+                           "Слушатели заметят разницу. Что делаем?", parse_mode="HTML", reply_markup=kb)
+            return
+        await _apply_replace(m, tid, f, title, artist, data.get("rp_key"), data.get("rp_page", 0))
+    except Exception as e:
+        logging.error(f"Ошибка в mg_replace_audio: {e}")
+        await m.answer(f"❌ Ошибка: {e}")
 
 @dp.message(F.audio)
 async def imp_track(m: types.Message):
@@ -3879,7 +3962,7 @@ async def search(m: types.Message, state: FSMContext):
     cur = await state.get_state()
     if cur in (PlaylistForm.waiting_name, BroadcastForm.waiting_text, DonateForm.waiting_amount, RequestForm.waiting_text, BuyStarsForm.waiting_amount,
                VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours, ReqDraftForm.waiting_text,
-               MissedLinkForm.waiting_query):
+               MissedLinkForm.waiting_query, MgReplaceForm.waiting_audio):
         return
     q = m.text.strip()
     if not q: return
@@ -4146,6 +4229,7 @@ async def _mg_card(key: str, page: int, tid: int):
                               callback_data=f"mg_b_{key}_{page}_{tid}")],
         [InlineKeyboardButton(text="🎧 Послушать", callback_data=f"mg_l_{key}_{page}_{tid}"),
          InlineKeyboardButton(text="🗑 Удалить", callback_data=f"mg_d_{key}_{page}_{tid}")],
+        [InlineKeyboardButton(text="🔄 Заменить файл", callback_data=f"mg_r_{key}_{page}_{tid}")],
         [InlineKeyboardButton(text="↩️ К списку", callback_data=f"mg_p_{key}_{page}")],
     ])
     return text, kb
@@ -4171,7 +4255,7 @@ async def mg_cmd(m: types.Message):
         await m.answer(f"❌ Ошибка: {e}")
 
 @dp.callback_query(F.data.startswith("mg_"))
-async def mg_callbacks(c: types.CallbackQuery):
+async def mg_callbacks(c: types.CallbackQuery, state: FSMContext):
     if c.from_user.id != ADMIN_ID:
         await c.answer("❌", show_alert=True)
         return
@@ -4199,6 +4283,22 @@ async def mg_callbacks(c: types.CallbackQuery):
                 )
                 await c.answer()
                 return
+        elif action == "r":    # заменить файл трека
+            tid = int(parts[4])
+            async with db_pool.acquire() as conn:
+                r = await conn.fetchrow("SELECT id, title, artist FROM tracks WHERE id=$1", tid)
+            if not r:
+                await c.answer("❌ Трек уже удалён", show_alert=True)
+                return
+            await state.set_state(MgReplaceForm.waiting_audio)
+            await state.update_data(rp_key=key, rp_page=page, rp_tid=tid)
+            await c.message.answer(
+                f"🔄 <b>Замена файла</b>\n<b>{html.escape(format_track(r['artist'], r['title']))}</b> · <code>#{r['id']}</code>\n\n"
+                "Пришли новый аудиофайл. Название и исполнитель возьмутся из его тегов. "
+                "Прослушивания, избранное, плейлисты и голоса сохранятся.\n\nОтмена: /cancel",
+                parse_mode="HTML")
+            await c.answer()
+            return
         elif action in ("o", "b", "l"):    # карточка / бас / послушать
             tid = int(parts[4])
             if action == "b":
