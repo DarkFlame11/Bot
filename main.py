@@ -1328,6 +1328,13 @@ def _fuzzy_query_parts(variants):
     sims = ", ".join(f"strict_word_similarity(${i + 1}, {HAY_SQL})" for i in range(len(params)))
     return f"GREATEST({sims})", params, len(params) + 1
 
+# В поиске одна запись на песню: бас-версию прячем, если её обычная версия тоже найдена (переключатель — кнопкой под треком)
+_NO_BASS_DUP = (
+    "NOT (s.is_bass AND EXISTS (SELECT 1 FROM sub o WHERE NOT o.is_bass AND o.id <> s.id "
+    f"AND {_vn('o.title')} = {_vn('s.title')} AND {_vn('s.title')} <> '' "
+    f"AND ({_va('o.artist')} = {_va('s.artist')} OR {_va('o.artist')} = '' OR {_va('s.artist')} = '')))"
+)
+
 async def run_search(query, offset=0, limit=None):
     async with db_pool.acquire() as conn:
         var = get_search_var(query)
@@ -1342,11 +1349,12 @@ async def run_search(query, offset=0, limit=None):
                 if where_expr == "FALSE":
                     continue
                 sql = (
-                    f"SELECT id, title, artist, COUNT(*) OVER() AS total "
-                    f"FROM (SELECT id, title, artist, plays, "
+                    f"WITH sub AS (SELECT id, title, artist, plays, COALESCE(is_bass, FALSE) AS is_bass, "
                     f"             ({score_expr}) AS score "
-                    f"      FROM tracks WHERE {where_expr}) sub "
-                    f"ORDER BY score DESC, plays DESC, id DESC "
+                    f"      FROM tracks WHERE {where_expr}) "
+                    f"SELECT id, title, artist, is_bass, COUNT(*) OVER() AS total FROM sub s "
+                    f"WHERE {_NO_BASS_DUP} "
+                    f"ORDER BY score DESC, is_bass, plays DESC, id DESC "
                     f"LIMIT ${p} OFFSET ${p+1}"
                 )
                 params.extend([limit or PAGE_SIZE, offset])
@@ -1367,10 +1375,10 @@ async def run_search(query, offset=0, limit=None):
                 fuzzy_min = FUZZY_MIN
                 sim_expr, fparams, fp = _fuzzy_query_parts(var_f)
                 sql = (
-                    f"SELECT id, title, artist, COUNT(*) OVER() AS total "
-                    f"FROM (SELECT id, title, artist, plays, ({sim_expr}) AS sim FROM tracks) sub "
-                    f"WHERE sim >= {fuzzy_min} "
-                    f"ORDER BY sim DESC, plays DESC, id DESC "
+                    f"WITH sub AS (SELECT id, title, artist, plays, COALESCE(is_bass, FALSE) AS is_bass, ({sim_expr}) AS sim FROM tracks) "
+                    f"SELECT id, title, artist, is_bass, COUNT(*) OVER() AS total FROM sub s "
+                    f"WHERE sim >= {fuzzy_min} AND {_NO_BASS_DUP} "
+                    f"ORDER BY sim DESC, is_bass, plays DESC, id DESC "
                     f"LIMIT ${fp} OFFSET ${fp+1}"
                 )
                 fparams.extend([limit or PAGE_SIZE, offset])
@@ -3430,6 +3438,11 @@ SEARCH_SHORT_LABEL = 20     # название не длиннее — можн�
 
 def _track_label(r, limit: int = 52) -> str:
     label = format_track(r['artist'], r['title'])
+    try:
+        if r['is_bass']:
+            label = "🔊 " + label   # бас-версия отличается от обычной значком
+    except (KeyError, IndexError):
+        pass
     return label if len(label) <= limit else label[:limit - 1].rstrip() + "…"
 
 def track_buttons(res, side=None, prefix="", cb=None) -> list:
