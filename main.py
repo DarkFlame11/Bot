@@ -171,6 +171,7 @@ STR = {
     "bass_head": "🔊 <b>Бас</b> · {mode}", "bass_none": "🔊 Раздел «Бас» пока пуст — скоро здесь появятся треки.",
     "bass_top": "🔥 Топ", "bass_new": "🆕 Новое", "bass_rnd": "🎲 Случайный бас",
     "placeholder": "🔍 Название трека или исполнитель…",
+    "btn_var_bass": "🔊 Бас-версия", "btn_var_norm": "🎵 Обычная версия",
     "menu_updated": "✨ В боте новое: «🏆 Победители» голосований, «👤 Профиль» с серией 🔥 и раздел «🔊 Бас» 🎧",
     # подписка
     "gate_text": "🔒 Доступ к боту только для подписчиков канала <b>{title}</b>.\n\nПодпишись и нажми «Я подписался» — и сразу продолжим.",
@@ -320,6 +321,7 @@ STR = {
     "bass_head": "🔊 <b>Bass</b> · {mode}", "bass_none": "🔊 The Bass section is empty for now — tracks are coming soon.",
     "bass_top": "🔥 Top", "bass_new": "🆕 New", "bass_rnd": "🎲 Random bass",
     "placeholder": "🔍 Track title or artist…",
+    "btn_var_bass": "🔊 Bass version", "btn_var_norm": "🎵 Regular version",
     "menu_updated": "✨ New in the bot: “🏆 Winners” of the votes, “👤 Profile” with a streak 🔥 and a “🔊 Bass” section 🎧",
     "gate_text": "🔒 The bot is only for subscribers of the channel <b>{title}</b>.\n\nSubscribe and tap “I subscribed” — and we'll continue right away.",
     "gate_title": "our channel", "gate_open": "📢 Open channel", "gate_done": "✅ I subscribed",
@@ -1010,19 +1012,49 @@ def num_buttons(ids):
     b = [InlineKeyboardButton(text=DIGITS[i], callback_data=f"track_{tid}") for i, tid in enumerate(ids)]
     return [b[i:i+5] for i in range(0, len(b), 5)]
 
+def _vn(col: str) -> str:
+    """SQL: название без скобок, слов bass/boosted/бас и всего кроме букв и цифр — для поиска второй версии трека."""
+    return (f"regexp_replace(regexp_replace(regexp_replace(lower({col}), '[\\(\\[][^\\)\\]]*[\\)\\]]', '', 'g'), "
+            f"'(bass|boosted|басс?)', '', 'g'), '[^a-z0-9а-яё]', '', 'g')")
+
+def _va(col: str) -> str:
+    """SQL: исполнитель для сравнения версий ('' если это ник или Unknown)."""
+    return (f"CASE WHEN {col} IS NULL OR {col} LIKE '@%' OR lower({col}) IN ('unknown', '') THEN '' "
+            f"ELSE regexp_replace(lower({col}), '[^a-z0-9а-яё]', '', 'g') END")
+
+async def _other_version(conn, tid):
+    """Вторая версия того же трека (обычная ↔ бас). Возвращает (id, is_bass_у_найденного) или None."""
+    return await conn.fetchrow(f"""
+        SELECT o.id, COALESCE(o.is_bass, FALSE) AS is_bass
+        FROM tracks c JOIN tracks o
+          ON COALESCE(o.is_bass, FALSE) <> COALESCE(c.is_bass, FALSE) AND o.id <> c.id
+         AND {_vn('o.title')} = {_vn('c.title')} AND {_vn('c.title')} <> ''
+         AND ({_va('o.artist')} = {_va('c.artist')} OR {_va('o.artist')} = '' OR {_va('c.artist')} = '')
+        WHERE c.id = $1 ORDER BY o.id LIMIT 1""", tid)
+
 async def track_keyboard(tid, uid):
     pool = await get_db()
+    other = None
     async with pool.acquire() as conn:
         result = await conn.fetchval("SELECT 1 FROM favorites WHERE user_id=$1 AND track_id=$2", uid, tid)
         inf = result is not None
+        try:
+            other = await _other_version(conn, tid)
+        except Exception as e:
+            logging.warning(f"_other_version: {e}")
     btn = InlineKeyboardButton(
         text=tr(uid, "btn_unfav") if inf else tr(uid, "btn_fav"),
         callback_data=f"unfav_{tid}" if inf else f"fav_{tid}"
     )
-    return InlineKeyboardMarkup(inline_keyboard=[
+    rows = [
         [btn, InlineKeyboardButton(text=tr(uid, "btn_addpl"), callback_data=f"topl_{tid}")],
         [InlineKeyboardButton(text=tr(uid, "btn_similar"), callback_data=f"rec_{tid}")]
-    ])
+    ]
+    if other:
+        rows.insert(0, [InlineKeyboardButton(
+            text=tr(uid, "btn_var_bass" if other['is_bass'] else "btn_var_norm"),
+            callback_data=f"track_{other['id']}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 # --- ПОИСК И ТРАНСЛИТЕРАЦИЯ ---
 CYR_LAT = {
