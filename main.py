@@ -1053,7 +1053,7 @@ async def track_keyboard(tid, uid):
     if other:
         rows.insert(0, [InlineKeyboardButton(
             text=tr(uid, "btn_var_bass" if other['is_bass'] else "btn_var_norm"),
-            callback_data=f"track_{other['id']}")])
+            callback_data=f"var_{other['id']}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 # --- ПОИСК И ТРАНСЛИТЕРАЦИЯ ---
@@ -2755,6 +2755,31 @@ async def rmpl(c: types.CallbackQuery):
         await show_playlist_page(pid, c.from_user.id, page, c, edit=True)
     except Exception as e:
         logging.error(f"Ошибка в rmpl: {e}")
+
+@dp.callback_query(F.data.startswith("var_"))
+async def switch_version(c: types.CallbackQuery):
+    """Переключение обычная ↔ бас версии: заменяем аудио в том же сообщении (если не вышло — шлём новым)."""
+    try:
+        tid = int(c.data.split("_")[1])
+        uid = c.from_user.id
+        async with db_pool.acquire() as conn:
+            r = await conn.fetchrow("SELECT id, file_id FROM tracks WHERE id=$1", tid)
+            if not r:
+                await c.answer(tr(uid, "not_found"), show_alert=True)
+                return
+            await log_play(conn, tid, uid)
+        kb = await track_keyboard(tid, uid)
+        try:
+            await c.message.edit_media(types.InputMediaAudio(media=r['file_id']), reply_markup=kb)
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                pass
+            else:
+                logging.info(f"edit_media не удалось ({e}), отправляю новым сообщением")
+                await c.message.answer_audio(r['file_id'], reply_markup=kb)
+        await c.answer()
+    except Exception as e:
+        logging.error(f"Ошибка в switch_version: {e}")
 
 @dp.callback_query(F.data.startswith("track_"))
 async def st(c: types.CallbackQuery):
