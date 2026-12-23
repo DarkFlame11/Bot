@@ -2673,7 +2673,7 @@ async def rnd_pl_cb(c: types.CallbackQuery):
 
 @dp.message(F.text.in_(btn_all("b_pl")))
 async def spl(m: types.Message, state: FSMContext):
-    await _pl_show(uid, m, state)
+    await _pl_show(m.from_user.id, m, state)
 
 async def _pl_show(uid: int, m, state: FSMContext):
     await state.clear()
