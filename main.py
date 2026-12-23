@@ -2335,10 +2335,10 @@ STREAK_REMIND_HOUR = int(os.environ.get("STREAK_REMIND_HOUR", "20"))   # во с
 STREAK_REMIND_MIN = int(os.environ.get("STREAK_REMIND_MIN", "3"))      # с какой длины серии напоминать
 STREAK_REMIND_ON = os.environ.get("STREAK_REMIND", "1") != "0"         # STREAK_REMIND=0 — выключить совсем
 
-async def send_streak_reminders() -> int:
-    """Раз в день: тем, у кого серия >= STREAK_REMIND_MIN и сегодня ещё не слушали. Возвращает, сколько отправлено."""
-    tz = _bot_tz()
-    today = datetime.datetime.now(tz).date()
+STREAK_LAST = {"date": None, "targets": None, "sent": None}   # последний запуск рассылки (для /remindcheck)
+
+async def _streak_targets(today):
+    """Кому сейчас положено напоминание: [(user_id, серия)]."""
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT DISTINCT p.user_id, date_trunc('minute', p.played_at) AS h FROM track_plays p "
@@ -2355,6 +2355,13 @@ async def send_streak_reminders() -> int:
         cur, _, _ = _streak_info(days, today)
         if cur >= STREAK_REMIND_MIN:
             targets.append((uid, cur))
+    return targets
+
+async def send_streak_reminders() -> int:
+    """Раз в день: тем, у кого серия >= STREAK_REMIND_MIN и сегодня ещё не слушали. Возвращает, сколько отправлено."""
+    today = datetime.datetime.now(_bot_tz()).date()
+    targets = await _streak_targets(today)
+    STREAK_LAST.update(date=today, targets=len(targets), sent=0)
     if not targets:
         return 0
     async with db_pool.acquire() as conn:
@@ -2380,7 +2387,43 @@ async def send_streak_reminders() -> int:
         async with db_pool.acquire() as conn:
             await conn.execute("UPDATE users SET streak_reminded_on=$1 WHERE user_id=$2", today, uid)
         await asyncio.sleep(0.05)
+    STREAK_LAST["sent"] = sent
     return sent
+
+@dp.message(Command("remindcheck"))
+async def remindcheck_cmd(m: types.Message):
+    """Админ: почему приходят/не приходят напоминания о серии."""
+    if m.from_user.id != ADMIN_ID:
+        return
+    try:
+        now = datetime.datetime.now(_bot_tz())
+        today = now.date()
+        uid = m.from_user.id
+        targets = await _streak_targets(today)
+        async with db_pool.acquire() as conn:
+            stamps = await conn.fetch(
+                "SELECT DISTINCT date_trunc('minute', played_at) AS h FROM track_plays "
+                "WHERE user_id=$1 AND played_at >= CURRENT_TIMESTAMP - INTERVAL '120 days'", uid)
+            u = await conn.fetchrow("SELECT is_active, COALESCE(streak_remind, TRUE) AS rem, streak_reminded_on FROM users WHERE user_id=$1", uid)
+        days = {_to_local_date(r['h']) for r in stamps}
+        cur, best, _ = _streak_info(days, today)
+        mine = next((c for t, c in targets if t == uid), None)
+        last = STREAK_LAST["date"]
+        lines = [
+            "🔔 <b>Напоминания о серии</b>",
+            f"Сейчас у бота: {now:%d.%m %H:%M} · отправка с {STREAK_REMIND_HOUR}:00 до 22:59",
+            f"Функция {'включена' if STREAK_REMIND_ON else 'ВЫКЛЮЧЕНА (STREAK_REMIND=0)'} · минимум серии: {STREAK_REMIND_MIN}",
+            f"Последний запуск с момента старта бота: " + (f"{last:%d.%m}, подходило {STREAK_LAST['targets']}, отправлено {STREAK_LAST['sent']}" if last else "ещё не было"),
+            f"Подходят под напоминание прямо сейчас: {len(targets)}",
+            "",
+            f"<b>У тебя:</b> серия {cur} (рекорд {best}), слушал сегодня: {'да' if today in days else 'нет'}, "
+            f"напоминания: {'вкл' if u and u['rem'] else 'выкл'}, последнее: {u['streak_reminded_on'] if u and u['streak_reminded_on'] else '—'}",
+            ("✅ Тебе напоминание положено." if mine else "ℹ️ Тебе напоминание сейчас не положено (серия короче минимума, ты уже слушал сегодня, оно выключено или уже было сегодня)."),
+        ]
+        await m.answer("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"remindcheck: {e}")
+        await m.answer(f"❌ {e}")
 
 @dp.callback_query(F.data == "srem_play")
 async def streak_remind_play(c: types.CallbackQuery):
