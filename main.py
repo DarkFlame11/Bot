@@ -979,6 +979,23 @@ def clean_artist(a):
         return ""
     return "" if re.sub(r"^[^\w@]+", "", a).startswith("@") else a
 
+
+_TITLE_ARTIST_RE = re.compile(r"^(.+?)\s+[–—-]\s+")
+
+def real_artist(artist, title) -> str:
+    """Исполнитель трека. Если в поле «исполнитель» ник канала/Unknown/пусто — берём из названия («Artist – Title»)."""
+    a = clean_artist(artist).strip()
+    if a and a.lower() != "unknown":
+        return a
+    m = _TITLE_ARTIST_RE.match(title or "")
+    return m.group(1).strip() if m else ""
+
+def sql_real_artist(alias: str) -> str:
+    """То же в SQL (в нижнем регистре); alias — псевдоним таблицы tracks."""
+    a, t = f"{alias}.artist", f"{alias}.title"
+    return (f"lower(btrim(CASE WHEN {a} IS NULL OR {a} LIKE '@%' OR lower({a}) IN ('unknown', '') "
+            f"THEN COALESCE(substring({t} from '^(.+?)\\s+[–—-]\\s+'), '') ELSE {a} END))")
+
 def format_track(a, t):
     return f"{a} — {t}" if clean_artist(a) else t
 
@@ -2150,13 +2167,22 @@ async def _profile_text(uid: int, name: str) -> str:
             "(SELECT COUNT(*) FROM favorites WHERE user_id=$1) AS favs, "
             "(SELECT COUNT(*) FROM playlists WHERE user_id=$1) AS pls, "
             "(SELECT joined_at FROM users WHERE user_id=$1) AS joined", uid)
-        top = await conn.fetchrow(
-            "SELECT t.artist, COUNT(*) AS c FROM track_plays p JOIN tracks t ON t.id = p.track_id "
-            "WHERE p.user_id=$1 AND t.artist IS NOT NULL AND t.artist NOT LIKE '@%' "
-            "AND lower(t.artist) NOT IN ('unknown', '') GROUP BY t.artist ORDER BY c DESC LIMIT 1", uid)
+        tops = await conn.fetch(
+            "SELECT t.artist, t.title, COUNT(*) AS c FROM track_plays p JOIN tracks t ON t.id = p.track_id "
+            "WHERE p.user_id=$1 GROUP BY t.id, t.artist, t.title", uid)
         stamps = await conn.fetch(
             "SELECT DISTINCT date_trunc('minute', played_at) AS played_at FROM track_plays "
             "WHERE user_id=$1 AND played_at >= CURRENT_TIMESTAMP - INTERVAL '400 days'", uid)
+    top = None
+    cnt, shown = {}, {}
+    for r_ in tops:   # исполнитель берём из тега или (если там ник канала) из названия «Artist – Title»
+        nm = real_artist(r_['artist'], r_['title'])
+        if nm:
+            cnt[nm.lower()] = cnt.get(nm.lower(), 0) + r_['c']
+            shown.setdefault(nm.lower(), nm)
+    if cnt:
+        k = max(cnt, key=lambda x: cnt[x])
+        top = {"artist": shown[k], "c": cnt[k]}
     tz_days = {_to_local_date(r['played_at']) for r in stamps}
     SEP = "━━━━━━━━━━━━━━"
     head = f"👤 <b>{html.escape(name or str(uid))}</b>"
@@ -2419,8 +2445,8 @@ WITH mine AS (
 ), mine_w AS (
     SELECT track_id, SUM(w) AS w FROM mine GROUP BY track_id
 ), art AS (
-    SELECT lower(t.artist) AS a, SUM(m.w) AS w FROM mine_w m JOIN tracks t ON t.id = m.track_id
-    WHERE t.artist IS NOT NULL AND t.artist NOT LIKE '@%' AND lower(t.artist) NOT IN ('unknown', '')
+    SELECT __RA_T__ AS a, SUM(m.w) AS w FROM mine_w m JOIN tracks t ON t.id = m.track_id
+    WHERE __RA_T__ <> ''
     GROUP BY 1
 ), peers AS (
     SELECT p.user_id, COUNT(DISTINCT p.track_id) AS c FROM track_plays p
@@ -2437,12 +2463,12 @@ WITH mine AS (
 SELECT t.id, t.title, t.artist,
        COALESCE(a.w, 0) * 2.0 + COALESCE(co.s, 0) * 1.0 + LN(1 + COALESCE(t.plays, 0)) AS score
 FROM tracks t
-LEFT JOIN art a ON a.a = lower(t.artist)
+LEFT JOIN art a ON a.a = __RA_T__
 LEFT JOIN co ON co.track_id = t.id
 WHERE t.id NOT IN (SELECT track_id FROM played) AND NOT COALESCE(t.is_bass, FALSE)
 ORDER BY score DESC, t.id DESC
 LIMIT 30
-"""
+""".replace("__RA_T__", sql_real_artist("t"))
 
 async def _foryou_show(uid: int, target, edit: bool = False):
     async with db_pool.acquire() as conn:
@@ -2923,11 +2949,11 @@ async def rec_cmd(c: types.CallbackQuery):
                 return
             cls = "COALESCE(is_bass, FALSE) = " + ("TRUE" if track['is_bass'] else "FALSE")
             recs = []
-            artist = track['artist']
-            if artist and not artist.startswith('@') and artist not in ('Unknown', ''):
+            artist = real_artist(track['artist'], track['title'])
+            if artist:
                 recs = list(await conn.fetch(
                     "SELECT id, title, artist FROM tracks "
-                    f"WHERE artist ILIKE $1 AND id != $2 AND {cls} ORDER BY plays DESC LIMIT 5",
+                    f"WHERE {sql_real_artist('tracks')} = lower($1) AND id != $2 AND {cls} ORDER BY plays DESC LIMIT 5",
                     artist, tid
                 ))
             if len(recs) < 5:
