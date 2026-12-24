@@ -14,7 +14,7 @@ import asyncpg
 from aiohttp import web
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -171,6 +171,18 @@ STR = {
     "bass_head": "🔊 <b>Бас</b> · {mode}", "bass_none": "🔊 Раздел «Бас» пока пуст — скоро здесь появятся треки.",
     "bass_top": "🔥 Топ", "bass_new": "🆕 Новое", "bass_rnd": "🎲 Случайный бас",
     "placeholder": "🔍 Название трека или исполнитель…",
+    "b_promo": "📣 Продвижение трека",
+    "promo_intro": "📣 <b>Продвижение трека</b>\n\nПришли свой трек, и после проверки я опубликую его в канале с пометкой «Реклама».\nСтоимость: <b>{p} ⭐️</b> — оплата только после одобрения заявки.\n\nПришли аудиофайл. Отмена: /cancel",
+    "promo_not_audio": "Пришли именно аудиофайл или /cancel",
+    "promo_caption_q": "✍️ Добавь короткую подпись к посту (до 300 символов) или пришли «-», чтобы без подписи.",
+    "promo_long": "⚠️ Слишком длинно, максимум 300 символов. Пришли короче или «-».",
+    "promo_sent": "✅ Заявка отправлена. Как только её проверят, я напишу тебе.",
+    "promo_exists": "⏳ Твоя заявка уже на проверке. Я напишу, когда будет решение.",
+    "promo_approved": "✅ Заявка одобрена! Оплати <b>{p} ⭐️</b>, и пост выйдет в канале.",
+    "promo_rejected": "❌ К сожалению, заявка на продвижение отклонена.",
+    "promo_inv_title": "Продвижение трека", "promo_inv_desc": "Пост с твоим треком в канале с пометкой «Реклама»", "promo_inv_label": "Продвижение",
+    "promo_done": "🎉 Оплата получена, пост опубликован в канале!",
+    "promo_paid_wait": "✅ Оплата получена. Пост будет опубликован в ближайшее время.",
     "btn_var_bass": "🔊 Бас-версия", "btn_var_norm": "🎵 Обычная версия",
     "menu_updated": "✨ В боте новое: «🏆 Победители» голосований, «👤 Профиль» с серией 🔥 и раздел «🔊 Бас» 🎧",
     # подписка
@@ -321,6 +333,18 @@ STR = {
     "bass_head": "🔊 <b>Bass</b> · {mode}", "bass_none": "🔊 The Bass section is empty for now — tracks are coming soon.",
     "bass_top": "🔥 Top", "bass_new": "🆕 New", "bass_rnd": "🎲 Random bass",
     "placeholder": "🔍 Track title or artist…",
+    "b_promo": "📣 Promote a track",
+    "promo_intro": "📣 <b>Track promotion</b>\n\nSend your track and, after a quick review, I'll publish it in the channel marked “Ad”.\nPrice: <b>{p} ⭐️</b> — you pay only after your request is approved.\n\nSend an audio file. Cancel: /cancel",
+    "promo_not_audio": "Please send an audio file or /cancel",
+    "promo_caption_q": "✍️ Add a short caption for the post (up to 300 characters) or send “-” for none.",
+    "promo_long": "⚠️ Too long, 300 characters max. Send a shorter one or “-”.",
+    "promo_sent": "✅ Request sent. I'll message you once it's reviewed.",
+    "promo_exists": "⏳ Your request is already being reviewed. I'll message you when there's a decision.",
+    "promo_approved": "✅ Request approved! Pay <b>{p} ⭐️</b> and the post goes live in the channel.",
+    "promo_rejected": "❌ Sorry, your promotion request was declined.",
+    "promo_inv_title": "Track promotion", "promo_inv_desc": "A post with your track in the channel marked “Ad”", "promo_inv_label": "Promotion",
+    "promo_done": "🎉 Payment received, the post is live in the channel!",
+    "promo_paid_wait": "✅ Payment received. The post will be published shortly.",
     "btn_var_bass": "🔊 Bass version", "btn_var_norm": "🎵 Regular version",
     "menu_updated": "✨ New in the bot: “🏆 Winners” of the votes, “👤 Profile” with a streak 🔥 and a “🔊 Bass” section 🎧",
     "gate_text": "🔒 The bot is only for subscribers of the channel <b>{title}</b>.\n\nSubscribe and tap “I subscribed” — and we'll continue right away.",
@@ -928,6 +952,10 @@ class PlaylistForm(StatesGroup):
 
 class BroadcastForm(StatesGroup):
     waiting_text = State()
+
+class PromoForm(StatesGroup):
+    waiting_audio = State()
+    waiting_caption = State()
 
 class DonateForm(StatesGroup):
     waiting_amount = State()
@@ -1919,6 +1947,12 @@ async def mg_replace_audio(m: types.Message, state: FSMContext):
         logging.error(f"Ошибка в mg_replace_audio: {e}")
         await m.answer(f"❌ Ошибка: {e}")
 
+@dp.message(PromoForm.waiting_audio, F.audio)
+async def promo_audio(m: types.Message, state: FSMContext):
+    await state.update_data(pf=m.audio.file_id, pt=(m.audio.title or "").strip(), pa=(m.audio.performer or "").strip())
+    await state.set_state(PromoForm.waiting_caption)
+    await m.answer(tr(m.from_user.id, "promo_caption_q"))
+
 @dp.message(F.audio)
 async def imp_track(m: types.Message):
     if m.from_user.id != ADMIN_ID: return
@@ -2186,6 +2220,13 @@ async def _profile_text(uid: int, name: str) -> str:
     tz_days = {_to_local_date(r['played_at']) for r in stamps}
     SEP = "━━━━━━━━━━━━━━"
     head = f"👤 <b>{html.escape(name or str(uid))}</b>"
+    try:
+        async with db_pool.acquire() as conn:
+            await _ensure_donations(conn)
+            if await conn.fetchval("SELECT 1 FROM donations WHERE user_id=$1 AND NOT refunded LIMIT 1", uid):
+                head += " 💎"
+    except Exception as e:
+        logging.warning(f"donor badge: {e}")
     if st['joined']:
         head += "\n<i>" + tr(uid, "prof_since", d=_to_local_date(st['joined']).strftime('%d.%m.%Y')) + "</i>"
     lines = [head, SEP, _streak_block(uid, tz_days), SEP]
@@ -2205,7 +2246,7 @@ def _profile_kb(uid: int, remind: bool = True) -> InlineKeyboardMarkup:
         [b("b_hist", "pf_hist"), b("b_winners", "pf_win")],
         [b("b_lang", "pf_lang")],
         [b("rem_toggle_on" if remind else "rem_toggle_off", "pf_rem")],
-        [b("b_donate", "pf_don")],
+        [b("b_donate", "pf_don"), b("b_promo", "pf_promo")],
     ])
 
 async def _get_remind(uid: int) -> bool:
@@ -2255,6 +2296,8 @@ async def profile_cb(c: types.CallbackQuery, state: FSMContext):
             await _lang_show(uid, c.message, state)
         elif act == "don":
             await _donate_show(uid, c.message, state)
+        elif act == "promo":
+            await _promo_start(uid, c.message, state)
     except Exception as e:
         logging.error(f"Ошибка в profile_cb: {e}")
 
@@ -3033,6 +3076,177 @@ async def cancel_cmd(m: types.Message, state: FSMContext):
     else:
         await m.answer(tr(m.from_user.id, "nothing_cancel"), reply_markup=get_menu(m.from_user.id))
 
+# --- ПРОДВИЖЕНИЕ ТРЕКА ЗА STARS ---
+PROMO_PRICE = int(os.environ.get("PROMO_PRICE", "100"))   # цена в Stars
+_PROMO_READY = False
+
+async def _ensure_promo(conn):
+    global _PROMO_READY
+    if not _PROMO_READY:
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS promo_requests (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT, "
+            "file_id TEXT NOT NULL, title TEXT, artist TEXT, caption TEXT, status TEXT DEFAULT 'pending', charge_id TEXT, "
+            "created_at TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'UTC'))")
+        _PROMO_READY = True
+
+@dp.message(Command("promo"))
+async def promo_cmd(m: types.Message, state: FSMContext):
+    await _promo_start(m.from_user.id, m, state)
+
+async def _send_promo_invoice(uid: int, rid: int):
+    await bot.send_message(uid, tr(uid, "promo_approved", p=PROMO_PRICE), parse_mode="HTML")
+    await bot.send_invoice(
+        chat_id=uid,
+        title=tr(uid, "promo_inv_title"), description=tr(uid, "promo_inv_desc"),
+        payload=f"promo:{rid}", currency="XTR",
+        prices=[LabeledPrice(label=tr(uid, "promo_inv_label"), amount=PROMO_PRICE)])
+
+async def _promo_start(uid: int, m, state: FSMContext):
+    await state.clear()
+    async with db_pool.acquire() as conn:
+        await _ensure_promo(conn)
+        cur = await conn.fetchrow(
+            "SELECT id, status FROM promo_requests WHERE user_id=$1 AND status IN ('pending','approved') ORDER BY id DESC LIMIT 1", uid)
+    if cur:
+        if cur['status'] == 'approved':
+            try:
+                await _send_promo_invoice(uid, cur['id'])
+                return
+            except Exception as e:
+                logging.error(f"promo invoice resend: {e}")
+        await m.answer(tr(uid, "promo_exists"))
+        return
+    await state.set_state(PromoForm.waiting_audio)
+    await m.answer(tr(uid, "promo_intro", p=PROMO_PRICE), parse_mode="HTML")
+
+@dp.message(PromoForm.waiting_audio, ~F.text.startswith("/"))
+async def promo_not_audio(m: types.Message):
+    await m.answer(tr(m.from_user.id, "promo_not_audio"))
+
+@dp.message(PromoForm.waiting_caption, F.text & ~F.text.startswith("/"))
+async def promo_caption(m: types.Message, state: FSMContext):
+    uid = m.from_user.id
+    cap = m.text.strip()
+    if len(cap) > 300:
+        await m.answer(tr(uid, "promo_long"))
+        return
+    if cap == "-":
+        cap = ""
+    data = await state.get_data()
+    await state.clear()
+    try:
+        async with db_pool.acquire() as conn:
+            await _ensure_promo(conn)
+            rid = await conn.fetchval(
+                "INSERT INTO promo_requests (user_id, username, file_id, title, artist, caption) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+                uid, m.from_user.username, data["pf"], data.get("pt"), data.get("pa"), cap)
+        await m.answer(tr(uid, "promo_sent"), reply_markup=get_menu(uid))
+        if ADMIN_ID:
+            await _promo_notify_admin(rid, uid, m.from_user.username, m.from_user.full_name, data, cap)
+    except Exception as e:
+        logging.error(f"promo_caption: {e}")
+        await m.answer(tr(uid, "err"))
+
+def _promo_kb(rid: int):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"pr_ok_{rid}"),
+        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"pr_no_{rid}")]])
+
+async def _promo_notify_admin(rid, uid, username, full_name, data, cap):
+    who = f"@{username}" if username else (full_name or str(uid))
+    await bot.send_audio(ADMIN_ID, data["pf"])
+    await bot.send_message(
+        ADMIN_ID,
+        f"📣 <b>Заявка на продвижение #{rid}</b>\nОт: {html.escape(who)} (id <code>{uid}</code>)\n"
+        f"Трек: {html.escape(format_track(data.get('pa'), data.get('pt')) or '—')}\n"
+        f"Подпись: {html.escape(cap) if cap else '—'}\nЦена: {PROMO_PRICE} ⭐️",
+        parse_mode="HTML", reply_markup=_promo_kb(rid))
+
+@dp.callback_query(F.data.startswith("pr_"))
+async def promo_admin_cb(c: types.CallbackQuery):
+    if c.from_user.id != ADMIN_ID:
+        await c.answer()
+        return
+    try:
+        _, act, rid = c.data.split("_")
+        rid = int(rid)
+        async with db_pool.acquire() as conn:
+            await _ensure_promo(conn)
+            r = await conn.fetchrow("SELECT id, user_id, status FROM promo_requests WHERE id=$1", rid)
+            if not r or r['status'] != 'pending':
+                await c.answer("Уже обработана", show_alert=True)
+                return
+            await conn.execute("UPDATE promo_requests SET status=$2 WHERE id=$1", rid, "approved" if act == "ok" else "rejected")
+        await c.answer()
+        try:
+            await c.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        if act == "ok":
+            try:
+                await _send_promo_invoice(r['user_id'], rid)
+                await c.message.answer(f"✅ Заявка #{rid} одобрена, счёт отправлен.")
+            except Exception as e:
+                await c.message.answer(f"⚠️ Одобрено, но счёт не отправился ({e}). Человек может открыть /promo, и счёт придёт снова.")
+        else:
+            try:
+                await bot.send_message(r['user_id'], tr(r['user_id'], "promo_rejected"))
+            except Exception:
+                pass
+            await c.message.answer(f"❌ Заявка #{rid} отклонена.")
+    except Exception as e:
+        logging.error(f"promo_admin_cb: {e}")
+
+async def _promo_publish(rid: int, uid: int, charge_id: str):
+    """После оплаты: публикуем пост в канале с пометкой «Реклама»."""
+    async with db_pool.acquire() as conn:
+        await _ensure_promo(conn)
+        r = await conn.fetchrow("SELECT * FROM promo_requests WHERE id=$1", rid)
+        if not r:
+            return
+        await conn.execute("UPDATE promo_requests SET status='paid', charge_id=$2 WHERE id=$1", rid, charge_id)
+    caption = "📣 <b>Реклама</b>\n\n" + (f"<b>{html.escape(format_track(r['artist'], r['title']))}</b>" if (r['title'] or r['artist']) else "")
+    if r['caption']:
+        caption += "\n\n" + html.escape(r['caption'])
+    try:
+        await bot.send_audio(get_channel_id(), r['file_id'], caption=caption.strip(), parse_mode="HTML")
+        async with db_pool.acquire() as conn:
+            await conn.execute("UPDATE promo_requests SET status='published' WHERE id=$1", rid)
+        await bot.send_message(uid, tr(uid, "promo_done"))
+        if ADMIN_ID:
+            await bot.send_message(ADMIN_ID, f"📣 Реклама #{rid} оплачена ({PROMO_PRICE} ⭐️) и опубликована в канале.")
+    except Exception as e:
+        logging.error(f"promo publish: {e}")
+        try:
+            await bot.send_message(uid, tr(uid, "promo_paid_wait"))
+        except Exception:
+            pass
+        if ADMIN_ID:
+            await bot.send_message(ADMIN_ID, f"⚠️ Реклама #{rid} оплачена, но пост не опубликовался: {e}\nОпубликуй вручную или верни деньги: /refund p{rid}")
+
+@dp.message(Command("promos"))
+async def promos_cmd(m: types.Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await _ensure_promo(conn)
+            pend = await conn.fetch("SELECT id, user_id, username, title, artist FROM promo_requests WHERE status='pending' ORDER BY id LIMIT 10")
+            last = await conn.fetch("SELECT id, user_id, username, status, title, artist FROM promo_requests ORDER BY id DESC LIMIT 10")
+        icons = {"pending": "⏳", "approved": "💳", "rejected": "❌", "paid": "⚠️", "published": "✅", "refunded": "↩️"}
+        lines = [f"📣 <b>Продвижение</b> · цена {PROMO_PRICE} ⭐️ (PROMO_PRICE)"]
+        if not last:
+            lines.append("\nЗаявок пока нет.")
+        for r in last:
+            who = f"@{r['username']}" if r['username'] else str(r['user_id'])
+            lines.append(f"{icons.get(r['status'], '•')} #{r['id']} {html.escape(who)} · {html.escape(format_track(r['artist'], r['title']) or '—')} · {r['status']}")
+        await m.answer("\n".join(lines), parse_mode="HTML")
+        for r in pend:
+            await m.answer(f"⏳ Заявка #{r['id']} ждёт решения", reply_markup=_promo_kb(r['id']))
+    except Exception as e:
+        logging.error(f"promos_cmd: {e}")
+        await m.answer(f"❌ {e}")
+
 # --- ДОНАТ (Telegram Stars) ---
 DONATE_MIN = 1
 DONATE_MAX = 100000
@@ -3072,14 +3286,42 @@ async def donate_amount(m: types.Message, state: FSMContext):
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery):
     try:
+        if (q.invoice_payload or "").startswith("promo:"):
+            async with db_pool.acquire() as conn:
+                await _ensure_promo(conn)
+                st = await conn.fetchval("SELECT status FROM promo_requests WHERE id=$1", int(q.invoice_payload.split(":")[1]))
+            if st != "approved":
+                await bot.answer_pre_checkout_query(q.id, ok=False, error_message="Заявка уже неактуальна")
+                return
         await bot.answer_pre_checkout_query(q.id, ok=True)
     except Exception as e:
         logging.error(f"Ошибка pre_checkout: {e}")
+
+_DON_READY = False
+
+async def _ensure_donations(conn):
+    global _DON_READY
+    if not _DON_READY:
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS donations (id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, amount INTEGER NOT NULL, "
+            "charge_id TEXT UNIQUE, created_at TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'UTC'), refunded BOOLEAN DEFAULT FALSE)")
+        _DON_READY = True
 
 @dp.message(F.successful_payment)
 async def on_payment(m: types.Message):
     sp = m.successful_payment
     amount = sp.total_amount
+    if (sp.invoice_payload or "").startswith("promo:"):
+        await _promo_publish(int(sp.invoice_payload.split(":")[1]), m.from_user.id, sp.telegram_payment_charge_id)
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await _ensure_donations(conn)
+            await conn.execute(
+                "INSERT INTO donations (user_id, amount, charge_id) VALUES ($1, $2, $3) ON CONFLICT (charge_id) DO NOTHING",
+                m.from_user.id, amount, sp.telegram_payment_charge_id)
+    except Exception as e:
+        logging.error(f"Не удалось сохранить донат: {e}")
     await m.answer(
         tr(m.from_user.id, "don_thanks", n=amount),
         parse_mode="HTML",
@@ -3095,6 +3337,80 @@ async def on_payment(m: types.Message):
             )
         except Exception as e:
             logging.error(f"Не удалось уведомить админа о донате: {e}")
+
+@dp.message(Command("donations"))
+async def donations_cmd(m: types.Message):
+    if m.from_user.id != ADMIN_ID:
+        return
+    try:
+        month0 = datetime.datetime.combine(_local_today().replace(day=1), datetime.time.min, tzinfo=_bot_tz()).astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        async with db_pool.acquire() as conn:
+            await _ensure_donations(conn)
+            tot = await conn.fetchrow(
+                "SELECT COALESCE(SUM(amount) FILTER (WHERE NOT refunded), 0) AS s, COUNT(*) FILTER (WHERE NOT refunded) AS n, "
+                "COALESCE(SUM(amount) FILTER (WHERE NOT refunded AND created_at >= $1), 0) AS sm FROM donations", month0)
+            top = await conn.fetch(
+                "SELECT d.user_id, SUM(d.amount) AS s, MAX(u.username) AS un, MAX(u.first_name) AS fn FROM donations d "
+                "LEFT JOIN users u ON u.user_id = d.user_id WHERE NOT d.refunded GROUP BY d.user_id ORDER BY s DESC LIMIT 5")
+            last = await conn.fetch(
+                "SELECT d.id, d.user_id, d.amount, d.created_at, d.refunded, u.username, u.first_name FROM donations d "
+                "LEFT JOIN users u ON u.user_id = d.user_id ORDER BY d.id DESC LIMIT 10")
+        def who(un, fn, uid_):
+            return html.escape(f"@{un}" if un else (fn or str(uid_)))
+        lines = [f"💝 <b>Донаты</b>", f"Всего: <b>{tot['s']} ⭐️</b> ({tot['n']} шт.) · в этом месяце: <b>{tot['sm']} ⭐️</b>"]
+        if top:
+            lines += ["", "<b>Топ поддержавших</b>"] + [f"{i}. {who(r['un'], r['fn'], r['user_id'])} — {r['s']} ⭐️" for i, r in enumerate(top, 1)]
+        if last:
+            lines += ["", "<b>Последние</b> (номер для /refund)"]
+            for r in last:
+                d = _to_local_date(r['created_at']).strftime('%d.%m') if r['created_at'] else ""
+                lines.append(f"#{r['id']} · {d} · {who(r['username'], r['first_name'], r['user_id'])} · {r['amount']} ⭐️" + (" · ↩️ возврат" if r['refunded'] else ""))
+        if not top and not last:
+            lines.append("\nПока донатов нет.")
+        await m.answer("\n".join(lines), parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"donations_cmd: {e}")
+        await m.answer(f"❌ {e}")
+
+@dp.message(Command("refund"))
+async def refund_cmd(m: types.Message, command: CommandObject):
+    """Админ: /refund <номер доната из /donations> — вернуть Stars."""
+    if m.from_user.id != ADMIN_ID:
+        return
+    try:
+        arg = (command.args or "").strip().lstrip("#")
+        if arg.lower().startswith("p") and arg[1:].isdigit():   # возврат за рекламу: /refund p3
+            async with db_pool.acquire() as conn:
+                await _ensure_promo(conn)
+                pr = await conn.fetchrow("SELECT id, user_id, charge_id, status FROM promo_requests WHERE id=$1", int(arg[1:]))
+                if not pr or not pr['charge_id']:
+                    await m.answer("Такой оплаченной рекламы нет")
+                    return
+                if pr['status'] == 'refunded':
+                    await m.answer("Эта реклама уже возвращена")
+                    return
+                await bot.refund_star_payment(user_id=pr['user_id'], telegram_payment_charge_id=pr['charge_id'])
+                await conn.execute("UPDATE promo_requests SET status='refunded' WHERE id=$1", pr['id'])
+            await m.answer(f"↩️ Возвращено за рекламу #{pr['id']}")
+            return
+        if not arg.isdigit():
+            await m.answer("Использование: /refund <номер доната из /donations> или /refund p<номер рекламы>")
+            return
+        async with db_pool.acquire() as conn:
+            await _ensure_donations(conn)
+            d = await conn.fetchrow("SELECT id, user_id, amount, charge_id, refunded FROM donations WHERE id=$1", int(arg))
+            if not d:
+                await m.answer("Такого доната нет")
+                return
+            if d['refunded']:
+                await m.answer("Этот донат уже возвращён")
+                return
+            await bot.refund_star_payment(user_id=d['user_id'], telegram_payment_charge_id=d['charge_id'])
+            await conn.execute("UPDATE donations SET refunded=TRUE WHERE id=$1", d['id'])
+        await m.answer(f"↩️ Возвращено {d['amount']} ⭐️ (донат #{d['id']})")
+    except Exception as e:
+        logging.error(f"refund_cmd: {e}")
+        await m.answer(f"❌ Не удалось вернуть: {e}")
 
 @dp.message(Command("stats"))
 async def stats_cmd(m: types.Message):
@@ -4101,7 +4417,8 @@ async def search(m: types.Message, state: FSMContext):
     cur = await state.get_state()
     if cur in (PlaylistForm.waiting_name, BroadcastForm.waiting_text, DonateForm.waiting_amount, RequestForm.waiting_text, BuyStarsForm.waiting_amount,
                VoteDraftForm.waiting_query, VoteDraftForm.waiting_hours, ReqDraftForm.waiting_text,
-               MissedLinkForm.waiting_query, MgReplaceForm.waiting_audio):
+               MissedLinkForm.waiting_query, MgReplaceForm.waiting_audio,
+               PromoForm.waiting_audio, PromoForm.waiting_caption):
         return
     q = m.text.strip()
     if not q: return
@@ -6546,6 +6863,10 @@ async def main():
                 C("block", "⛔ Заблокировать пользователя"),
                 C("unblock", "✅ Разблокировать пользователя"),
                 C("starorders", "⭐ Заказы за Stars"),
+                C("donations", "💝 Донаты: итоги и список"),
+                C("refund", "↩️ Вернуть Stars: номер доната или pНОМЕР рекламы"),
+                C("promos", "📣 Заявки на продвижение треков"),
+                C("remindcheck", "🔔 Проверка напоминаний о серии"),
                 C("checkchannel", "🩺 Проверка канала и прав бота"),
                 C("testalert", "🚨 Проверить оповещение об ошибке"),
                 C("cancel", "↩️ Отменить текущее действие"),
