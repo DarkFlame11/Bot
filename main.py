@@ -1180,6 +1180,26 @@ def _norm_query(q: str) -> str:
     q = re.sub(r"[^\w\s]|_", " ", q)        # & - – , . ( ) и т.п. -> пробел
     return re.sub(r"\s+", " ", q).strip()
 
+# Как английские слова пишут по-русски: «фейс» = face, «майк» = mike, «лайк» = like
+_PH_CONS = "бвгджзклмнпрстфхцчшщ"
+_PH_C2L = {"б": "b", "в": "v", "г": "g", "д": "d", "ж": "j", "з": "z", "к": "k", "л": "l", "м": "m", "н": "n",
+           "п": "p", "р": "r", "с": "c", "т": "t", "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sh"}
+
+def _phon_cyr_to_lat(text: str) -> str:
+    """«фейс» -> «face», «майк» -> «mike». Только правила «гласная+согласная+e» (ей/ай)."""
+    out = re.sub(rf"ей([{_PH_CONS}])", lambda m: "a" + _PH_C2L[m.group(1)] + "e", text)
+    out = re.sub(rf"ай([{_PH_CONS}])", lambda m: "i" + _PH_C2L[m.group(1)] + "e", out)
+    return translit_to_latin(out) if out != text else ""
+
+_PH_L2C = {"b": "б", "c": "с", "d": "д", "f": "ф", "g": "г", "k": "к", "l": "л", "m": "м", "n": "н",
+           "p": "п", "r": "р", "s": "с", "t": "т", "v": "в", "z": "з"}
+
+def _phon_lat_to_cyr(text: str) -> str:
+    """«face» -> «фейс», «mike» -> «майк»."""
+    out = re.sub(r"a([bcdfgklmnprstvz])e\b", lambda m: "ей" + _PH_L2C[m.group(1)], text)
+    out = re.sub(r"i([bcdfgklmnprstvz])e\b", lambda m: "ай" + _PH_L2C[m.group(1)], out)
+    return translit_to_cyrillic(out) if out != text else ""
+
 def get_search_var(q):
     """Варианты запроса для поиска: как набрано, транслит, неверная раскладка."""
     base = _norm_query(q)
@@ -1190,7 +1210,7 @@ def get_search_var(q):
     only_lat = bool(letters) and all(c.isascii() for c in letters)
     only_cyr = bool(letters) and all(0x0400 <= ord(c) <= 0x04FF for c in letters)
     if only_cyr:
-        for fn in (translit_to_latin, translit_to_latin_simple):
+        for fn in (_phon_cyr_to_lat, translit_to_latin, translit_to_latin_simple):
             x = fn(base)
             if x and x not in v:
                 v.append(x)
@@ -1214,9 +1234,9 @@ def get_search_var(q):
             if x and x not in v:
                 v.append(x)
     elif only_lat:
-        x = translit_to_cyrillic(base)
-        if x and x not in v:
-            v.append(x)
+        for x in (_phon_lat_to_cyr(base), translit_to_cyrillic(base)):
+            if x and x not in v:
+                v.append(x)
         x = "".join(_EN_TO_RU.get(c, c) for c in base)      # «ghbdtn» -> «привет»
         if x not in v:
             v.append(x)
